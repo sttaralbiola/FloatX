@@ -62,8 +62,8 @@ jobs:
               applicationId 'com.sttar.floatdock'
               minSdk 26
               targetSdk 33
-              versionCode 5
-              versionName '3.2'
+              versionCode 7
+              versionName '3.4'
             }
             buildFeatures { aidl true }
             compileOptions {
@@ -82,11 +82,15 @@ jobs:
           cat > $A/IShell.aidl <<'EOF'
           package com.sttar.floatdock;
           import android.view.MotionEvent;
+          import android.view.Surface;
           interface IShell {
               void destroy() = 16777114;
               oneway void touch(in MotionEvent e, int displayId) = 1;
               oneway void key(int code, int displayId) = 2;
               oneway void exec(String cmd) = 3;
+              int createDisplay(String name, int w, int h, int dpi, in Surface surface) = 4;
+              oneway void resizeDisplay(int displayId, int w, int h, int dpi) = 5;
+              oneway void releaseDisplay(int displayId) = 6;
           }
           EOF
 
@@ -156,12 +160,22 @@ jobs:
           cat > $K/ShellService.kt <<'EOF'
           package com.sttar.floatdock
 
+          import android.content.Context
+          import android.hardware.display.DisplayManager
+          import android.hardware.display.VirtualDisplay
+          import android.os.Build
           import android.os.SystemClock
           import android.view.*
           import java.lang.reflect.Method
+          import java.util.concurrent.ConcurrentHashMap
 
           // Runs in the Shizuku shell process (uid 2000)
           class ShellService() : IShell.Stub() {
+              private var ctx: Context? = null
+              constructor(c: Context) : this() { ctx = c }
+              private val vds = ConcurrentHashMap<Int, VirtualDisplay>()
+              private var dmCache: DisplayManager? = null
+
               private val inputTarget: Pair<Any?, Method?> by lazy {
                   val candidates = listOf(
                       "android.hardware.input.InputManagerGlobal",
@@ -189,6 +203,61 @@ jobs:
                       sd?.invoke(e, d)
                       inj.invoke(mgr, e, 0)
                   } catch (_: Throwable) {}
+              }
+
+              // DisplayManager that talks to the system as the shell (so TRUSTED display flags are allowed)
+              private fun shellDm(): DisplayManager? {
+                  try {
+                      var base: Context? = ctx
+                      if (base == null) {
+                          val at = Class.forName("android.app.ActivityThread")
+                          val cur = at.getMethod("currentActivityThread").invoke(null) ?: return null
+                          base = at.getMethod("getSystemContext").invoke(cur) as? Context
+                      }
+                      if (base == null) return null
+                      var k: Class<*>? = base.javaClass
+                      while (k != null) {
+                          try {
+                              val f = k.getDeclaredField("mOpPackageName")
+                              f.isAccessible = true
+                              f.set(base, "com.android.shell")
+                              break
+                          } catch (_: NoSuchFieldException) { k = k.superclass }
+                      }
+                      val c = DisplayManager::class.java.getDeclaredConstructor(Context::class.java)
+                      c.isAccessible = true
+                      return c.newInstance(base)
+                  } catch (_: Throwable) {
+                      return null
+                  }
+              }
+
+              // PUBLIC | OWN_CONTENT_ONLY | SUPPORTS_TOUCH | DESTROY_CONTENT_ON_REMOVAL
+              // + TRUSTED | OWN_DISPLAY_GROUP (13+) + ALWAYS_UNLOCKED | TOUCH_FEEDBACK_DISABLED (14+)
+              // => the display is NOT tied to the phone's lock screen / screen-off state.
+              override fun createDisplay(name: String, w: Int, h: Int, dpi: Int, surface: Surface): Int {
+                  val dm = dmCache ?: shellDm()?.also { dmCache = it } ?: return -1
+                  val base = 1 or 8 or (1 shl 6) or (1 shl 8)
+                  val tries = ArrayList<Int>()
+                  if (Build.VERSION.SDK_INT >= 34) tries.add(base or (1 shl 10) or (1 shl 11) or (1 shl 12) or (1 shl 13))
+                  if (Build.VERSION.SDK_INT >= 33) tries.add(base or (1 shl 10) or (1 shl 11))
+                  for (f in tries) {
+                      try {
+                          val vd = dm.createVirtualDisplay(name, w, h, dpi, surface, f) ?: continue
+                          val id = vd.display.displayId
+                          vds[id] = vd
+                          return id
+                      } catch (_: Throwable) {}
+                  }
+                  return -1
+              }
+
+              override fun resizeDisplay(id: Int, w: Int, h: Int, dpi: Int) {
+                  try { vds[id]?.resize(w, h, dpi) } catch (_: Throwable) {}
+              }
+
+              override fun releaseDisplay(id: Int) {
+                  try { vds.remove(id)?.release() } catch (_: Throwable) {}
               }
 
               override fun destroy() { System.exit(0) }
@@ -336,6 +405,9 @@ jobs:
                   var resizeRun: Runnable? = null
                   var mini: View? = null
                   var miniLp: WindowManager.LayoutParams? = null
+                  var tries = 0
+                  var remote = false
+                  var vdTries = 0
               }
 
               private lateinit var wm: WindowManager
@@ -355,17 +427,40 @@ jobs:
               private val conn = object : ServiceConnection {
                   override fun onServiceConnected(n: ComponentName, b: IBinder) {
                       shell = IShell.Stub.asInterface(b)
+                      refreshNotif()
                       shell?.exec("settings put global force_resizable_activities 1; settings put global enable_freeform_support 0")
                   }
                   override fun onServiceDisconnected(n: ComponentName) { shell = null }
               }
               private val args by lazy {
                   Shizuku.UserServiceArgs(ComponentName(packageName, ShellService::class.java.name))
-                      .daemon(false).processNameSuffix("shell").debuggable(false).version(2)
+                      .daemon(false).processNameSuffix("shell").debuggable(false).version(3)
               }
-              private val binderL = Shizuku.OnBinderReceivedListener { bindShell() }
+              private val binderL = Shizuku.OnBinderReceivedListener { bindShell(); refreshNotif() }
+              private val deadL = Shizuku.OnBinderDeadListener { shell = null; refreshNotif() }
+              private var lastBind = 0L
               private fun bindShell() {
-                  if (shell == null && Sz.ready()) try { Shizuku.bindUserService(args, conn) } catch (_: Throwable) {}
+                  val now = SystemClock.uptimeMillis()
+                  if (shell != null || now - lastBind < 1500 || !Sz.ready()) return
+                  lastBind = now
+                  try { Shizuku.bindUserService(args, conn) } catch (_: Throwable) {}
+              }
+
+              // After screen off / lock / unlock: reconnect Shizuku and re-attach every window's picture
+              private val screenR = object : BroadcastReceiver() {
+                  override fun onReceive(c: Context, i: Intent) {
+                      val unlocked = i.action == Intent.ACTION_USER_PRESENT
+                      bindShell()
+                      refreshNotif()
+                      hd.postDelayed({
+                          bindShell()
+                          for (w in wins.values.toList()) {
+                              if (!w.remote) { try { w.vd?.surface = w.surface } catch (_: Throwable) {} }
+                              w.tv?.invalidate()
+                              if (unlocked && !w.remote && w.display >= 0) relaunchSoft(w)
+                          }
+                      }, 600)
+                  }
               }
 
               private fun toast(t: String) = Toast.makeText(this, t, Toast.LENGTH_LONG).show()
@@ -402,6 +497,13 @@ jobs:
                   if (Store.p(this).getBoolean("wake", true))
                       wl = (getSystemService(POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "fd:keep").also { it.acquire() }
                   try { Shizuku.addBinderReceivedListenerSticky(binderL) } catch (_: Throwable) {}
+                  try { Shizuku.addBinderDeadListener(deadL) } catch (_: Throwable) {}
+                  try {
+                      registerReceiver(screenR, IntentFilter().apply {
+                          addAction(Intent.ACTION_SCREEN_ON)
+                          addAction(Intent.ACTION_USER_PRESENT)
+                      })
+                  } catch (_: Throwable) {}
                   bindShell()
                   try { addBubble() } catch (_: Exception) { stopSelf() }
               }
@@ -411,9 +513,15 @@ jobs:
                   hidePanel()
                   wins.values.toList().forEach { closeWin(it) }
                   try { wm.removeView(bv) } catch (_: Exception) {}
+                  try { unregisterReceiver(screenR) } catch (_: Throwable) {}
+                  try { Shizuku.removeBinderDeadListener(deadL) } catch (_: Throwable) {}
                   try { Shizuku.removeBinderReceivedListener(binderL); Shizuku.unbindUserService(args, conn, true) } catch (_: Throwable) {}
                   wl?.let { if (it.isHeld) it.release() }
                   super.onDestroy()
+              }
+
+              private fun refreshNotif() {
+                  try { getSystemService(NotificationManager::class.java).notify(1, notif()) } catch (_: Throwable) {}
               }
 
               private fun notif(): Notification {
@@ -424,7 +532,7 @@ jobs:
                   return Notification.Builder(this, "fd")
                       .setSmallIcon(R.drawable.ic_dock)
                       .setContentTitle("FloatDock is running")
-                      .setContentText("Tap the bubble to open your apps & games")
+                      .setContentText(if (Sz.ready()) "Tap the bubble to open your apps & games" else "Shizuku is OFF - start it so touch works")
                       .setContentIntent(open).setOngoing(true)
                       .addAction(Notification.Action.Builder(Icon.createWithResource(this, R.drawable.ic_dock), "Stop", stop).build())
                       .build()
@@ -492,7 +600,13 @@ jobs:
                   if (wins.size >= MAX) { toast("Max $MAX windows (para hindi bumagal ang phone)"); return }
                   if (!packageManager.hasSystemFeature("android.software.activities_on_secondary_displays"))
                       toast("Warning: baka hindi suportado ng ROM ang apps sa virtual display")
-                  if (!Sz.ready()) toast("Shizuku off — hindi gagana ang touch sa loob ng window")
+                  if (!Sz.ready()) {
+                      toast("Shizuku is OFF - i-start muna ang Shizuku (Wireless debugging) tapos try ulit")
+                      packageManager.getLaunchIntentForPackage("moe.shizuku.privileged.api")?.let {
+                          try { startActivity(it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } catch (_: Throwable) {}
+                      }
+                      return
+                  }
                   bindShell()
                   createWin(pkg)
               }
@@ -503,12 +617,14 @@ jobs:
 
               // Scale DPI proportionally so the app renders its complete layout inside the floating window
               // without zoomed text, cropped edges, or missing buttons.
+              // Based on the SHORT side of the window, so portrait <-> landscape gives the same DPI.
+              // (A DPI change restarts most apps; an orientation change alone does not.)
               private fun calcDpi(contentW: Int, contentH: Int): Int {
                   val baseDpi = resources.displayMetrics.densityDpi
                   if (!Store.p(this).getBoolean("autofit_dpi", true)) return baseDpi
-                  val (portW, portH) = screenPortraitBounds()
-                  val refSide = if (contentW > contentH) portH else portW
-                  val scaled = (baseDpi * (max(contentW, 1).toFloat() / max(refSide, 1))).toInt()
+                  val (portW, _) = screenPortraitBounds()
+                  val shortSide = min(contentW, contentH)
+                  val scaled = (baseDpi * (max(shortSide, 1).toFloat() / max(portW, 1))).toInt()
                   return scaled.coerceIn(140, baseDpi)
               }
 
@@ -641,16 +757,16 @@ jobs:
                           val r = Runnable {
                               val nw = sw and -2
                               val nh = sh and -2
-                              if (nw > 0 && nh > 0) {
+                              // keep win.dpi unchanged on purpose; only resize when the size really changed
+                              if (nw > 0 && nh > 0 && (nw != win.vdW || nh != win.vdH)) {
                                   win.vdW = nw
                                   win.vdH = nh
-                                  win.dpi = calcDpi(nw, nh)
                                   st.setDefaultBufferSize(nw, nh)
-                                  try { win.vd?.resize(nw, nh, win.dpi) } catch (_: Exception) {}
+                                  if (win.remote) { try { shell?.resizeDisplay(win.display, nw, nh, win.dpi) } catch (_: Throwable) {} } else { try { win.vd?.resize(nw, nh, win.dpi) } catch (_: Exception) {} }
                               }
                           }
                           win.resizeRun = r
-                          hd.postDelayed(r, 120)
+                          hd.postDelayed(r, 400)
                       }
                       override fun onSurfaceTextureDestroyed(st: SurfaceTexture) = true
                       override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
@@ -659,6 +775,7 @@ jobs:
                   // Touch -> cloned & 1:1 scaled MotionEvent (multi-touch ready) -> Shizuku shell
                   tv.setOnTouchListener { view, e ->
                       val s = shell
+                      if (s == null && e.action == MotionEvent.ACTION_DOWN) bindShell()
                       if (win.display >= 0 && s != null) {
                           val copy = cloneScaledTouch(e, view, win)
                           try {
@@ -753,8 +870,28 @@ jobs:
                   win.vdH = nh
                   win.dpi = calcDpi(nw, nh)
                   st.setDefaultBufferSize(nw, nh)
+                  // wait a moment for the Shizuku link instead of silently using the weaker display
+                  if (shell == null && win.vdTries < 8 && Sz.ready()) {
+                      win.vdTries++
+                      bindShell()
+                      hd.postDelayed({ if (wins[win.pkg] === win && win.display < 0) startVd(win, st, w, h) }, 300)
+                      return
+                  }
                   val sf = Surface(st)
                   win.surface = sf
+                  // 1) Preferred: trusted, always-unlocked display created by the Shizuku shell process.
+                  val sh = shell
+                  if (sh != null) {
+                      val id = try { sh.createDisplay("fd-${win.pkg}", nw, nh, win.dpi, sf) } catch (_: Throwable) { -1 }
+                      if (id >= 0) {
+                          win.remote = true
+                          win.display = id
+                          hd.postDelayed({ launchOn(win) }, 350)
+                          return
+                      }
+                  }
+                  toast("Trusted display not available on this ROM - baka mag-lock ang window pag nag-screen off")
+                  // 2) Fallback: display owned by this app (old behaviour)
                   // PUBLIC | OWN_CONTENT_ONLY | SUPPORTS_TOUCH | DESTROY_CONTENT_ON_REMOVAL
                   // (no ROTATES_WITH_CONTENT: the display must keep the exact shape of the window, so the picture and touches always line up)
                   val flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
@@ -773,10 +910,22 @@ jobs:
                   }
               }
 
+              private fun relaunchSoft(w: Win) {
+                  val i = packageManager.getLaunchIntentForPackage(w.pkg) ?: return
+                  val cn = i.component?.flattenToShortString() ?: return
+                  shell?.exec("am start -n $cn --display ${w.display} --user 0 -f 0x10000000")
+              }
+
               private fun launchOn(win: Win) {
                   val i = packageManager.getLaunchIntentForPackage(win.pkg) ?: return
                   val cn = i.component?.flattenToShortString() ?: return
                   val s = shell
+                  if (s == null && win.tries < 12) {
+                      win.tries++
+                      bindShell()
+                      hd.postDelayed({ if (wins[win.pkg] === win) launchOn(win) }, 400)
+                      return
+                  }
                   if (s != null) {
                       // shell: am start --display <id>  (NEW_TASK | MULTIPLE_TASK so it opens here even if running elsewhere)
                       val base = "am start -n $cn --display ${win.display} --user 0 -f 0x18000000"
@@ -881,7 +1030,7 @@ jobs:
                   wins.remove(w.pkg)
                   removeMini(w)
                   w.resizeRun?.let { hd.removeCallbacks(it) }
-                  try { w.vd?.release() } catch (_: Exception) {}
+                  if (w.remote) { try { shell?.releaseDisplay(w.display) } catch (_: Throwable) {} } else { try { w.vd?.release() } catch (_: Exception) {} }
                   w.root?.let { try { wm.removeView(it) } catch (_: Exception) {} }
                   try { w.surface?.release() } catch (_: Exception) {}
               }
