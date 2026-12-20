@@ -62,8 +62,8 @@ jobs:
               applicationId 'com.sttar.floatdock'
               minSdk 26
               targetSdk 33
-              versionCode 4
-              versionName '3.1'
+              versionCode 5
+              versionName '3.2'
             }
             buildFeatures { aidl true }
             compileOptions {
@@ -334,6 +334,8 @@ jobs:
                   var ow = 0
                   var oh = 0
                   var resizeRun: Runnable? = null
+                  var mini: View? = null
+                  var miniLp: WindowManager.LayoutParams? = null
               }
 
               private lateinit var wm: WindowManager
@@ -353,7 +355,7 @@ jobs:
               private val conn = object : ServiceConnection {
                   override fun onServiceConnected(n: ComponentName, b: IBinder) {
                       shell = IShell.Stub.asInterface(b)
-                      shell?.exec("settings put global force_resizable_activities 1; settings put global enable_freeform_support 1")
+                      shell?.exec("settings put global force_resizable_activities 1; settings put global enable_freeform_support 0")
                   }
                   override fun onServiceDisconnected(n: ComponentName) { shell = null }
               }
@@ -463,6 +465,11 @@ jobs:
               }
 
               private fun raiseBubble() {
+                  for (w in wins.values) {
+                      val m = w.mini ?: continue
+                      val ml = w.miniLp ?: continue
+                      try { wm.removeView(m); wm.addView(m, ml) } catch (_: Exception) {}
+                  }
                   val v = bv ?: return
                   try { wm.removeView(v); wm.addView(v, bp) } catch (_: Exception) {}
               }
@@ -609,8 +616,9 @@ jobs:
                       when (e.action) {
                           MotionEvent.ACTION_DOWN -> { sx = lp.x; sy = lp.y; ox = e.rawX; oy = e.rawY }
                           MotionEvent.ACTION_MOVE -> {
-                              lp.x = (sx + e.rawX - ox).toInt()
-                              lp.y = (sy + e.rawY - oy).toInt()
+                              val sc = realScreen()
+                              lp.x = (sx + e.rawX - ox).toInt().coerceIn(-(lp.width - dp(80)), sc.x - dp(80))
+                              lp.y = (sy + e.rawY - oy).toInt().coerceIn(0, sc.y - dp(60))
                               try { wm.updateViewLayout(root, lp) } catch (_: Exception) {}
                           }
                       }
@@ -619,7 +627,7 @@ jobs:
 
                   // Content: solid black FrameLayout + opaque TextureView with identity transform
                   val tv = TextureView(this).apply {
-                      isOpaque = true
+                      isOpaque = false
                       setTransform(Matrix())
                   }
                   tv.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
@@ -673,8 +681,9 @@ jobs:
                       when (e.action) {
                           MotionEvent.ACTION_DOWN -> { rw = lp.width; rh = lp.height; px = e.rawX; py = e.rawY }
                           MotionEvent.ACTION_MOVE -> {
-                              lp.width = max(dp(220), rw + (e.rawX - px).toInt()) and -2
-                              lp.height = max(dp(220), rh + (e.rawY - py).toInt()) and -2
+                              val sc = realScreen()
+                              lp.width = (rw + (e.rawX - px).toInt()).coerceIn(dp(220), sc.x) and -2
+                              lp.height = (rh + (e.rawY - py).toInt()).coerceIn(dp(220), sc.y) and -2
                               try { wm.updateViewLayout(root, lp) } catch (_: Exception) {}
                           }
                       }
@@ -685,7 +694,7 @@ jobs:
                       setBackgroundColor(Color.BLACK)
                   }
                   content.addView(tv, FrameLayout.LayoutParams(-1, -1))
-                  content.addView(grip, FrameLayout.LayoutParams(dp(30), dp(30), Gravity.BOTTOM or Gravity.END))
+                  content.addView(grip, FrameLayout.LayoutParams(dp(36), dp(36), Gravity.BOTTOM or Gravity.END))
                   root.addView(bar, LinearLayout.LayoutParams(-1, tb))
                   root.addView(content, LinearLayout.LayoutParams(-1, 0, 1f))
 
@@ -746,10 +755,11 @@ jobs:
                   st.setDefaultBufferSize(nw, nh)
                   val sf = Surface(st)
                   win.surface = sf
-                  // PUBLIC | OWN_CONTENT_ONLY | SUPPORTS_TOUCH | ROTATES_WITH_CONTENT | DESTROY_CONTENT_ON_REMOVAL
+                  // PUBLIC | OWN_CONTENT_ONLY | SUPPORTS_TOUCH | DESTROY_CONTENT_ON_REMOVAL
+                  // (no ROTATES_WITH_CONTENT: the display must keep the exact shape of the window, so the picture and touches always line up)
                   val flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
                       DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
-                      (1 shl 6) or (1 shl 7) or (1 shl 8)
+                      (1 shl 6) or (1 shl 8)
                   try {
                       val vd = getSystemService(DisplayManager::class.java)
                           .createVirtualDisplay("fd-${win.pkg}", nw, nh, win.dpi, sf, flags)
@@ -769,7 +779,9 @@ jobs:
                   val s = shell
                   if (s != null) {
                       // shell: am start --display <id>  (NEW_TASK | MULTIPLE_TASK so it opens here even if running elsewhere)
-                      s.exec("am start -n $cn --display ${win.display} --user 0 -f 0x18000000")
+                      val base = "am start -n $cn --display ${win.display} --user 0 -f 0x18000000"
+                      // --windowingMode 1 = FULLSCREEN: app fills the whole virtual display (no small freeform box)
+                      if (Build.VERSION.SDK_INT >= 29) s.exec("$base --windowingMode 1 || $base") else s.exec(base)
                       return
                   }
                   try {
@@ -778,29 +790,96 @@ jobs:
                   } catch (e: Exception) { toast("Launch failed: ${e.message}") }
               }
 
+              // ---- Minimize: the window keeps running (invisible) and a draggable app-icon bubble stands in for it
               private fun hideWin(w: Win) {
                   val l = w.lp ?: return
-                  w.ow = l.width; w.oh = l.height
-                  l.width = 1; l.height = 1
+                  if (w.hidden) return
+                  l.alpha = 0f
                   l.flags = l.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-                  w.root?.visibility = View.GONE
                   try { wm.updateViewLayout(w.root, l) } catch (_: Exception) {}
                   w.hidden = true
+                  addMini(w)
+                  raiseBubble()
               }
 
               private fun showWin(w: Win) {
                   val l = w.lp ?: return
-                  l.width = w.ow; l.height = w.oh
+                  l.alpha = 1f
                   l.flags = l.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
-                  w.root?.visibility = View.VISIBLE
                   try { wm.updateViewLayout(w.root, l) } catch (_: Exception) {}
                   w.hidden = false
-                  w.tv?.setTransform(Matrix())
+                  removeMini(w)
                   raiseBubble()
+              }
+
+              private fun addMini(w: Win) {
+                  if (w.mini != null) return
+                  val s = dp(54)
+                  val inner = s - dp(10)
+                  val v = FrameLayout(this).apply {
+                      background = GradientDrawable().apply {
+                          cornerRadius = dp(14).toFloat()
+                          setColor(0xE61C1C1E.toInt())
+                          setStroke(dp(1), 0x66FFFFFF)
+                      }
+                      elevation = dp(6).toFloat()
+                  }
+                  v.addView(appIcon(this, w.pkg, inner), FrameLayout.LayoutParams(inner, inner, Gravity.CENTER))
+                  val ml = WindowManager.LayoutParams(
+                      s, s, ovType,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                      PixelFormat.TRANSLUCENT
+                  ).apply {
+                      gravity = Gravity.TOP or Gravity.START
+                      x = realScreen().x - s - dp(4)
+                      y = dp(110) + wins.values.count { it.mini != null } * (s + dp(8))
+                  }
+                  var dx = 0f; var dy = 0f; var sx = 0; var sy = 0; var moved = false
+                  v.setOnTouchListener { _, e ->
+                      when (e.action) {
+                          MotionEvent.ACTION_DOWN -> { sx = ml.x; sy = ml.y; dx = e.rawX; dy = e.rawY; moved = false }
+                          MotionEvent.ACTION_MOVE -> {
+                              val mx = e.rawX - dx; val my = e.rawY - dy
+                              if (abs(mx) > dp(8) || abs(my) > dp(8)) moved = true
+                              if (moved) {
+                                  ml.x = (sx + mx).toInt(); ml.y = (sy + my).toInt()
+                                  try { wm.updateViewLayout(v, ml) } catch (_: Exception) {}
+                              }
+                          }
+                          MotionEvent.ACTION_UP -> if (moved) snapView(v, ml) else showWin(w)
+                      }
+                      true
+                  }
+                  try {
+                      wm.addView(v, ml)
+                      w.mini = v
+                      w.miniLp = ml
+                  } catch (e: Exception) {
+                      // could not draw the icon -> never leave the window invisible with no way back
+                      showWin(w)
+                      toast("Overlay error: ${e.message}")
+                  }
+              }
+
+              private fun removeMini(w: Win) {
+                  w.mini?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+                  w.mini = null
+                  w.miniLp = null
+              }
+
+              private fun snapView(v: View, l: WindowManager.LayoutParams) {
+                  val sw = realScreen().x
+                  val to = if (l.x + l.width / 2 < sw / 2) dp(4) else sw - l.width - dp(4)
+                  ValueAnimator.ofInt(l.x, to).apply {
+                      duration = 180
+                      addUpdateListener { l.x = it.animatedValue as Int; try { wm.updateViewLayout(v, l) } catch (_: Exception) {} }
+                      start()
+                  }
               }
 
               private fun closeWin(w: Win) {
                   wins.remove(w.pkg)
+                  removeMini(w)
                   w.resizeRun?.let { hd.removeCallbacks(it) }
                   try { w.vd?.release() } catch (_: Exception) {}
                   w.root?.let { try { wm.removeView(it) } catch (_: Exception) {} }
