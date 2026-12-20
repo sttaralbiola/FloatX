@@ -1,1247 +1,956 @@
-name: Build FloatDock APK
-
+name: Build Prism APK
 on:
-  push:
-    branches: [main, master]
   workflow_dispatch:
-
+  push:
+    branches: [main]
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
-
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.7'
-
-      - name: Android SDK
+      - name: Write manifest and icons
         run: |
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0" >/dev/null || true
-
-      - name: Generate project
-        run: |
-          P=FloatDock
-          K=$P/app/src/main/java/com/sttar/floatdock
-          A=$P/app/src/main/aidl/com/sttar/floatdock
-          R=$P/app/src/main/res
-          mkdir -p $K $A $R/drawable $R/values $R/mipmap-anydpi-v26
-
-          cat > $P/settings.gradle <<'EOF'
-          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
-          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
-          rootProject.name = "FloatDock"
-          include ':app'
-          EOF
-
-          cat > $P/build.gradle <<'EOF'
-          plugins {
-            id 'com.android.application' version '8.2.2' apply false
-            id 'org.jetbrains.kotlin.android' version '1.9.22' apply false
-          }
-          EOF
-
-          cat > $P/gradle.properties <<'EOF'
-          android.useAndroidX=true
-          org.gradle.jvmargs=-Xmx3g
-          EOF
-
-          cat > $P/app/build.gradle <<'EOF'
-          plugins {
-            id 'com.android.application'
-            id 'org.jetbrains.kotlin.android'
-          }
-          android {
-            namespace 'com.sttar.floatdock'
-            compileSdk 34
-            defaultConfig {
-              applicationId 'com.sttar.floatdock'
-              minSdk 26
-              targetSdk 33
-              versionCode 3
-              versionName '3.0'
-            }
-            buildFeatures { aidl true }
-            compileOptions {
-              sourceCompatibility JavaVersion.VERSION_17
-              targetCompatibility JavaVersion.VERSION_17
-            }
-            kotlinOptions { jvmTarget = '17' }
-          }
-          dependencies {
-            implementation 'dev.rikka.shizuku:api:13.1.5'
-            implementation 'dev.rikka.shizuku:provider:13.1.5'
-          }
-          EOF
-
-          # Runs as shell (uid 2000) via Shizuku UserService: injects touch/keys into a display, runs shell commands
-          cat > $A/IShell.aidl <<'EOF'
-          package com.sttar.floatdock;
-          import android.view.MotionEvent;
-          interface IShell {
-              void destroy() = 16777114;
-              oneway void touch(in MotionEvent e, int displayId) = 1;
-              oneway void key(int code, int displayId) = 2;
-              oneway void exec(String cmd) = 3;
-          }
-          EOF
-
-          cat > $P/app/src/main/AndroidManifest.xml <<'EOF'
-          <?xml version="1.0" encoding="utf-8"?>
-          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+          mkdir -p res/xml res/drawable src/app/prism gen
+          cat > AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="app.prism">
             <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
-            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
-            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
-            <uses-permission android:name="android.permission.WAKE_LOCK"/>
-            <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
-            <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
-            <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"/>
             <uses-permission android:name="moe.shizuku.manager.permission.API_V23"/>
-            <application
-              android:label="FloatDock"
-              android:icon="@mipmap/ic_launcher"
-              android:allowBackup="false"
-              android:hardwareAccelerated="true"
-              android:theme="@android:style/Theme.Material.Light.NoActionBar">
-              <activity android:name=".MainActivity" android:exported="true" android:windowSoftInputMode="adjustPan">
-                <intent-filter>
-                  <action android:name="android.intent.action.MAIN"/>
-                  <category android:name="android.intent.category.LAUNCHER"/>
-                </intent-filter>
+            <queries><intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent></queries>
+            <application android:label="Prism" android:icon="@drawable/icon" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTop" android:windowSoftInputMode="adjustResize|stateHidden">
+                <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
               </activity>
-              <service android:name=".FloatService" android:exported="false"/>
-              <receiver android:name=".BootReceiver" android:exported="true">
-                <intent-filter>
-                  <action android:name="android.intent.action.BOOT_COMPLETED"/>
-                </intent-filter>
-              </receiver>
-              <provider
-                android:name="rikka.shizuku.ShizukuProvider"
-                android:authorities="${applicationId}.shizuku"
-                android:multiprocess="false"
-                android:enabled="true"
-                android:exported="true"
-                android:permission="android.permission.INTERACT_ACROSS_USERS_FULL"/>
+              <service android:name=".FloatService" android:exported="true" android:label="Prism" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
+                <meta-data android:name="android.accessibilityservice" android:resource="@xml/a11y"/>
+              </service>
+              <provider android:name="rikka.shizuku.ShizukuProvider" android:authorities="app.prism.shizuku" android:exported="true" android:multiprocess="false" android:permission="android.permission.INTERACT_ACROSS_USERS_FULL"/>
             </application>
           </manifest>
           EOF
-
-          cat > $R/values/colors.xml <<'EOF'
-          <resources><color name="ic_bg">#FF0A84FF</color></resources>
+          cat > res/xml/a11y.xml <<'EOF'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android" android:accessibilityFeedbackType="feedbackGeneric" android:accessibilityEventTypes="typeWindowStateChanged" android:canRetrieveWindowContent="false"/>
           EOF
-
-          D='M6,4h3a2,2 0 0 1 2,2v3a2,2 0 0 1 -2,2h-3a2,2 0 0 1 -2,-2v-3a2,2 0 0 1 2,-2zM15,4h3a2,2 0 0 1 2,2v3a2,2 0 0 1 -2,2h-3a2,2 0 0 1 -2,-2v-3a2,2 0 0 1 2,-2zM6,13h3a2,2 0 0 1 2,2v3a2,2 0 0 1 -2,2h-3a2,2 0 0 1 -2,-2v-3a2,2 0 0 1 2,-2zM15,13h3a2,2 0 0 1 2,2v3a2,2 0 0 1 -2,2h-3a2,2 0 0 1 -2,-2v-3a2,2 0 0 1 2,-2z'
-          VH='<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">'
-          ST='android:strokeColor="#FFFFFF" android:strokeWidth="2.4" android:strokeLineCap="round" android:strokeLineJoin="round"'
-
-          echo "$VH<path android:fillColor=\"#FFFFFF\" android:pathData=\"$D\"/></vector>" > $R/drawable/ic_dock.xml
-          echo "<vector xmlns:android=\"http://schemas.android.com/apk/res/android\" android:width=\"108dp\" android:height=\"108dp\" android:viewportWidth=\"108\" android:viewportHeight=\"108\"><group android:scaleX=\"2\" android:scaleY=\"2\" android:translateX=\"30\" android:translateY=\"30\"><path android:fillColor=\"#FFFFFF\" android:pathData=\"$D\"/></group></vector>" > $R/drawable/ic_launcher_fg.xml
-          echo "$VH<path $ST android:pathData=\"M15,5L8,12L15,19\"/></vector>" > $R/drawable/ic_back.xml
-          echo "$VH<path $ST android:pathData=\"M6,6L18,18M18,6L6,18\"/></vector>" > $R/drawable/ic_close.xml
-          echo "$VH<path $ST android:pathData=\"M6,12L18,12\"/></vector>" > $R/drawable/ic_minus.xml
-          echo "$VH<path $ST android:pathData=\"M20,10L10,20M20,16L16,20\"/></vector>" > $R/drawable/ic_resize.xml
-          echo "$VH<path $ST android:pathData=\"M4,9V4H9M20,9V4H15M4,15V20H9M20,15V20H15\"/></vector>" > $R/drawable/ic_fullscreen.xml
-          echo "$VH<path $ST android:pathData=\"M9,4V9H4M15,4V9H20M9,20V15H4M15,20V15H20\"/></vector>" > $R/drawable/ic_exit_fs.xml
-          echo "$VH<path $ST android:pathData=\"M19,8A7,7 0 1 0 19,16M19,4V8H15\"/></vector>" > $R/drawable/ic_rotate.xml
-
-          cat > $R/mipmap-anydpi-v26/ic_launcher.xml <<'EOF'
-          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
-            <background android:drawable="@color/ic_bg"/>
-            <foreground android:drawable="@drawable/ic_launcher_fg"/>
-          </adaptive-icon>
+          cat > res/drawable/icon.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="48dp" android:height="48dp" android:viewportWidth="48" android:viewportHeight="48">
+            <path android:fillColor="#0F172A" android:pathData="M12,0H36Q48,0 48,12V36Q48,48 36,48H12Q0,48 0,36V12Q0,0 12,0Z"/>
+            <path android:fillColor="#4F46E5" android:fillAlpha="0.35" android:pathData="M0,24H48V36Q48,48 36,48H12Q0,48 0,36Z"/>
+            <path android:fillColor="#06B6D4" android:pathData="M24,8L38,34H10Z"/>
+            <path android:fillColor="#6366F1" android:fillAlpha="0.85" android:pathData="M24,8L38,34H24Z"/>
+            <path android:fillColor="#FFFFFF" android:pathData="M24,15L31,29H17Z"/>
+          </vector>
           EOF
+          vec() { printf '<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24"><path android:fillColor="#FFFFFF" android:pathData="%s"/></vector>\n' "$2" > "res/drawable/$1.xml"; }
+          vec ic_minimize "M6,11h12v2H6z"
+          vec ic_rotate "M17.65,6.35A7.958,7.958 0,0 0,12 4c-4.42,0 -7.99,3.58 -7.99,8s3.57,8 7.99,8c3.73,0 6.84,-2.55 7.73,-6h-2.08A5.99,5.99 0,0 1,12 18c-3.31,0 -6,-2.69 -6,-6s2.69,-6 6,-6c1.66,0 3.14,0.69 4.22,1.78L13,11h7V4l-2.35,2.35z"
+          vec ic_opacity "M12,2C6.48,2 2,6.48 2,12s4.48,10 10,10 10,-4.48 10,-10S17.52,2 12,2zm0,18V4c4.41,0 8,3.59 8,8s-3.59,8 -8,8z"
+          vec ic_close "M19,6.41L17.59,5 12,10.59 6.41,5 5,6.41 10.59,12 5,17.59 6.41,19 12,13.41 17.59,19 19,17.59 13.41,12z"
+          vec ic_back "M15.41,7.41L14,6l-6,6 6,6 1.41,-1.41L10.83,12z"
+          vec ic_vol_down "M18.5,12c0,-1.77 -1.02,-3.29 -2.5,-4.03v8.05c1.48,-0.73 2.5,-2.25 2.5,-4.02zM5,9v6h4l5,5V4L9,9H5z"
+          vec ic_vol_up "M3,9v6h4l5,5V4L7,9H3zm13.5,3c0,-1.77 -1.02,-3.29 -2.5,-4.03v8.05c1.48,-0.73 2.5,-2.25 2.5,-4.02zM14,3.23v2.06c2.89,0.86 5,3.54 5,6.71s-2.11,5.85 -5,6.71v2.06c4.01,-0.91 7,-4.49 7,-8.77s-2.99,-7.86 -7,-8.77z"
+          vec ic_vol_mute "M16.5,12c0,-1.77 -1.02,-3.29 -2.5,-4.03v2.21l2.45,2.45c0.03,-0.2 0.05,-0.41 0.05,-0.63zm2.5,0c0,0.94 -0.2,1.82 -0.54,2.64l1.51,1.51C20.63,14.91 21,13.5 21,12c0,-4.28 -2.99,-7.86 -7,-8.77v2.06c2.89,0.86 5,3.54 5,6.71zM4.27,3L3,4.27 7.73,9H3v6h4l5,5v-6.73l4.25,4.25c-0.67,0.52 -1.42,0.93 -2.25,1.18v2.06c1.38,-0.31 2.63,-0.95 3.69,-1.81L19.73,21 21,19.73l-9,-9L4.27,3zM12,4L9.91,6.09 12,8.18V4z"
+          vec ic_resize "M15,3l2.3,2.3 -2.89,2.87 1.42,1.42L18.7,6.7 21,9V3h-6zM3,9l2.3,-2.3 2.87,2.89 1.42,-1.42L6.7,5.3 9,3H3v6zm6,12l-2.3,-2.3 2.89,-2.87 -1.42,-1.42L5.3,17.3 3,15v6h6zm12,-6l-2.3,2.3 -2.87,-2.89 -1.42,1.42 2.89,2.87L15,21h6v-6z"
+          vec ic_settings "M19.14,12.94c0.04,-0.3 0.06,-0.61 0.06,-0.94 0,-0.32 -0.02,-0.64 -0.07,-0.94l2.03,-1.58c0.18,-0.14 0.23,-0.41 0.12,-0.61l-1.92,-3.32c-0.12,-0.22 -0.37,-0.29 -0.59,-0.22l-2.39,0.96c-0.5,-0.38 -1.03,-0.7 -1.62,-0.94L14.4,2.81c-0.04,-0.24 -0.24,-0.41 -0.48,-0.41h-3.84c-0.24,0 -0.43,0.17 -0.47,0.41L9.25,5.35C8.66,5.59 8.12,5.92 7.63,6.29L5.24,5.33c-0.22,-0.08 -0.47,0 -0.59,0.22L2.74,8.87C2.62,9.08 2.66,9.34 2.86,9.48l2.03,1.58C4.84,11.36 4.8,11.69 4.8,12s0.02,0.64 0.07,0.94l-2.03,1.58c-0.18,0.14 -0.23,0.41 -0.12,0.61l1.92,3.32c0.12,0.22 0.37,0.29 0.59,0.22l2.39,-0.96c0.5,0.38 1.03,0.7 1.62,0.94l0.36,2.54c0.05,0.24 0.24,0.41 0.48,0.41h3.84c0.24,0 0.44,-0.17 0.47,-0.41l0.36,-2.54c0.59,-0.24 1.13,-0.56 1.62,-0.94l2.39,0.96c0.22,0.08 0.47,0 0.59,-0.22l1.92,-3.32c0.12,-0.22 0.07,-0.47 -0.12,-0.61L19.14,12.94zM12,15.6c-1.98,0 -3.6,-1.62 -3.6,-3.6s1.62,-3.6 3.6,-3.6 3.6,1.62 3.6,3.6 -1.62,3.6 -3.6,3.6z"
+          vec ic_swap "M6.99,11L3,15l3.99,4v-3H14v-2H6.99v-3zM21,9l-3.99,-4v3H10v2h7.01v3L21,9z"
+          vec ic_home "M10,20v-6h4v6h5v-8h3L12,3 2,12h3v8z"
+          vec ic_notifications "M12,22c1.1,0 2,-0.9 2,-2h-4c0,1.1 0.89,2 2,2zm6,-6v-5c0,-3.07 -1.64,-5.64 -4.5,-6.32V4c0,-0.83 -0.67,-1.5 -1.5,-1.5s-1.5,0.67 -1.5,1.5v0.68C7.63,5.36 6,7.92 6,11v5l-2,2v1h16v-1l-2,-2z"
+          vec ic_screenshot "M9,2L7.17,4H4c-1.1,0 -2,0.9 -2,2v12c0,1.1 0.9,2 2,2h16c1.1,0 2,-0.9 2,-2V6c0,-1.1 -0.9,-2 -2,-2h-3.17L15,2H9zm3,15c-2.76,0 -5,-2.24 -5,-5s2.24,-5 5,-5 5,2.24 5,5 -2.24,5 -5,5z"
+          vec ic_lock "M18,8h-1V6c0,-2.76 -2.24,-5 -5,-5S7,3.24 7,6v2H6c-1.1,0 -2,0.9 -2,2v10c0,1.1 0.9,2 2,2h12c1.1,0 2,-0.9 2,-2V10c0,-1.1 -0.9,-2 -2,-2zm-6,9c-1.1,0 -2,-0.9 -2,-2s0.9,-2 2,-2 2,0.9 2,2 -0.9,2 -2,2zm3.1,-9H8.9V6c0,-1.71 1.39,-3.1 3.1,-3.1 1.71,0 3.1,1.39 3.1,3.1v2z"
+          vec ic_pin "M16,12V4h1V2H7v2h1v8l-2,2v2h5.2v6h1.6v-6H18v-2l-2,-2z"
+          vec ic_snap "M3,5v14c0,1.1 0.9,2 2,2h14c1.1,0 2,-0.9 2,-2V5c0,-1.1 -0.9,-2 -2,-2H5c-1.1,0 -2,0.9 -2,2zm16,6H5V5h14v6zm0,8H5v-6h14v6z"
+          vec ic_fullscreen "M7,14H5v5h5v-2H7v-3zm-2,-4h2V7h3V5H5v5zm12,7h-3v2h5v-5h-2v3zM14,5v2h3v3h2V5h-5z"
+          vec ic_brightness "M20,8.69V4h-4.69L12,0.69 8.69,4H4v4.69L0.69,12 4,15.31V20h4.69L12,23.31 15.31,20H20v-4.69L23.31,12 20,8.69zM12,18c-3.31,0 -6,-2.69 -6,-6s2.69,-6 6,-6 6,2.69 6,6 -2.69,6 -6,6zm0,-10c-2.21,0 -4,1.79 -4,4s1.79,4 4,4 4,-1.79 4,-4 -1.79,-4 -4,-4z"
+      - name: Write MainActivity
+        run: |
+          cat > src/app/prism/MainActivity.java <<'EOF'
+          package app.prism;
+          import android.app.Activity;
+          import android.content.*;
+          import android.content.pm.*;
+          import android.graphics.*;
+          import android.graphics.drawable.*;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.text.*;
+          import android.view.*;
+          import android.widget.*;
+          import java.util.*;
+          import rikka.shizuku.Shizuku;
 
-          cat > $K/ShellService.kt <<'EOF'
-          package com.sttar.floatdock
+          public class MainActivity extends Activity {
+            SharedPreferences prefs;
+            PackageManager pm;
+            List<ResolveInfo> allApps = new ArrayList<>();
+            LinearLayout appsContainer;
+            TextView selectedCountBadge;
+            String currentQuery = "";
 
-          import android.os.SystemClock
-          import android.view.*
-          import java.lang.reflect.Method
+            @Override protected void onCreate(Bundle s) {
+              super.onCreate(s);
+              prefs = getSharedPreferences("prism", 0);
+              pm = getPackageManager();
+              Shizuku.addBinderReceivedListenerSticky(() -> runOnUiThread(this::render));
+              Shizuku.addRequestPermissionResultListener((c, r) -> runOnUiThread(this::render));
+            }
+            @Override protected void onResume() { super.onResume(); render(); }
 
-          // Runs in the Shizuku shell process (uid 2000)
-          class ShellService() : IShell.Stub() {
-              private val inputTarget: Pair<Any?, Method?> by lazy {
-                  val candidates = listOf(
-                      "android.hardware.input.InputManagerGlobal",
-                      "android.hardware.input.InputManager"
-                  )
-                  for (name in candidates) {
-                      try {
-                          val cls = Class.forName(name)
-                          val mgr = cls.getMethod("getInstance").invoke(null)
-                          val m = cls.getMethod("injectInputEvent", InputEvent::class.java, Integer.TYPE)
-                          if (mgr != null) return@lazy Pair(mgr, m)
-                      } catch (_: Throwable) {}
-                  }
-                  Pair(null, null)
+            static boolean shizukuReady() {
+              try { return Shizuku.pingBinder() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED; }
+              catch (Exception e) { return false; }
+            }
+            boolean a11yReady() {
+              String on = Settings.Secure.getString(getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+              return on != null && on.contains(getPackageName() + "/");
+            }
+            int dp(float v) { return (int) (v * getResources().getDisplayMetrics().density); }
+            GradientDrawable box(int fill, int stroke, int r) {
+              GradientDrawable g = new GradientDrawable();
+              g.setColor(fill);
+              if (stroke != 0) g.setStroke(dp(1), stroke);
+              g.setCornerRadius(dp(r));
+              return g;
+            }
+            TextView label(String s, float sz, int col, boolean bold) {
+              TextView t = new TextView(this);
+              t.setText(s); t.setTextSize(sz); t.setTextColor(col);
+              if (bold) t.setTypeface(null, Typeface.BOLD);
+              return t;
+            }
+            void notifyEdgeUpdate() {
+              Intent i = new Intent("app.prism.UPDATE_EDGE");
+              i.setPackage(getPackageName());
+              sendBroadcast(i);
+            }
+            void addPermCard(LinearLayout p, String title, String desc, boolean ok, Runnable tap) {
+              LinearLayout row = new LinearLayout(this);
+              row.setGravity(Gravity.CENTER_VERTICAL);
+              row.setBackground(box(0xFF111420, ok ? 0x3322C55E : 0xFF1F2438, 16));
+              row.setPadding(dp(16), dp(13), dp(16), dp(13));
+              LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
+              rlp.setMargins(0, dp(8), 0, 0);
+              LinearLayout col = new LinearLayout(this);
+              col.setOrientation(LinearLayout.VERTICAL);
+              col.addView(label(title, 15, 0xFFF8FAFC, true));
+              TextView sub = label(desc, 12, 0xFF94A3B8, false);
+              sub.setPadding(0, dp(2), 0, 0);
+              col.addView(sub);
+              row.addView(col, new LinearLayout.LayoutParams(0, -2, 1));
+              TextView pill = label(ok ? "Allowed" : "Enable", 12, ok ? 0xFF4ADE80 : 0xFF38BDF8, true);
+              pill.setBackground(box(ok ? 0x2222C55E : 0x2606B6D4, ok ? 0x5522C55E : 0x6606B6D4, 20));
+              pill.setPadding(dp(12), dp(6), dp(12), dp(6));
+              row.addView(pill);
+              row.setOnClickListener(v -> tap.run());
+              p.addView(row, rlp);
+            }
+            SeekBar addSlider(LinearLayout p, String title, int min, int max, int cur, String unit, java.util.function.IntConsumer onChange) {
+              LinearLayout h = new LinearLayout(this);
+              h.setPadding(0, dp(12), 0, dp(4));
+              h.addView(label(title, 14, 0xFFE2E8F0, true), new LinearLayout.LayoutParams(0, -2, 1));
+              TextView valTv = label(cur + unit, 13, 0xFF38BDF8, true);
+              h.addView(valTv);
+              p.addView(h);
+              SeekBar sb = new SeekBar(this);
+              sb.setMax(max - min);
+              sb.setProgress(Math.max(0, cur - min));
+              sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                public void onProgressChanged(SeekBar s, int pr, boolean u) {
+                  int v = pr + min;
+                  valTv.setText(v + unit);
+                  if (u) onChange.accept(v);
+                }
+                public void onStartTrackingTouch(SeekBar s) {}
+                public void onStopTrackingTouch(SeekBar s) {}
+              });
+              p.addView(sb);
+              return sb;
+            }
+            void render() {
+              allApps = pm.queryIntentActivities(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0);
+              allApps.sort(new ResolveInfo.DisplayNameComparator(pm));
+              LinearLayout root = new LinearLayout(this);
+              root.setOrientation(LinearLayout.VERTICAL);
+              root.setPadding(dp(18), dp(28), dp(18), dp(36));
+
+              LinearLayout header = new LinearLayout(this);
+              header.setGravity(Gravity.CENTER_VERTICAL);
+              ImageView appIcon = new ImageView(this);
+              appIcon.setImageResource(R.drawable.icon);
+              LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(dp(46), dp(46));
+              ilp.setMargins(0, 0, dp(12), 0);
+              header.addView(appIcon, ilp);
+              LinearLayout titleCol = new LinearLayout(this);
+              titleCol.setOrientation(LinearLayout.VERTICAL);
+              titleCol.addView(label("Prism", 26, -1, true));
+              titleCol.addView(label("Floating Multitask Suite", 12, 0xFF94A3B8, false));
+              header.addView(titleCol, new LinearLayout.LayoutParams(0, -2, 1));
+              boolean ready = Settings.canDrawOverlays(this) && shizukuReady() && a11yReady();
+              TextView status = label(ready ? "Active" : "Setup", 12, ready ? 0xFF4ADE80 : 0xFFFBBF24, true);
+              status.setBackground(box(ready ? 0x2222C55E : 0x22F59E0B, ready ? 0x5522C55E : 0x55F59E0B, 20));
+              status.setPadding(dp(12), dp(6), dp(12), dp(6));
+              header.addView(status);
+              root.addView(header);
+
+              TextView pt = label("PERMISSIONS & SERVICE", 11, 0xFF64748B, true);
+              pt.setPadding(dp(4), dp(22), 0, dp(4));
+              root.addView(pt);
+              addPermCard(root, "Display over other apps", "Required for floating windows & mini icon",
+                  Settings.canDrawOverlays(this), () -> startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()))));
+              addPermCard(root, "Shizuku", "Powers virtual displays, brightness & touch",
+                  shizukuReady(), () -> {
+                    if (Shizuku.pingBinder()) Shizuku.requestPermission(1);
+                    else Toast.makeText(this, "Start Shizuku first", Toast.LENGTH_LONG).show();
+                  });
+              addPermCard(root, "Edge Handle (Accessibility)", "Shows the white edge bar on your screen",
+                  a11yReady(), () -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+
+              TextView et = label("WHITE EDGE BAR", 11, 0xFF64748B, true);
+              et.setPadding(dp(4), dp(24), 0, dp(8));
+              root.addView(et);
+              LinearLayout edgeCard = new LinearLayout(this);
+              edgeCard.setOrientation(LinearLayout.VERTICAL);
+              edgeCard.setBackground(box(0xFF111420, 0xFF1F2438, 20));
+              edgeCard.setPadding(dp(16), dp(16), dp(16), dp(16));
+
+              FrameLayout previewBox = new FrameLayout(this);
+              previewBox.setBackground(box(0xFF080A12, 0xFF1C2032, 14));
+              LinearLayout.LayoutParams pblp = new LinearLayout.LayoutParams(-1, dp(74));
+              pblp.setMargins(0, 0, 0, dp(14));
+              TextView ph = label("Live Edge Bar Preview", 12, 0xFF64748B, false);
+              ph.setGravity(Gravity.CENTER);
+              previewBox.addView(ph, new FrameLayout.LayoutParams(-1, -1));
+              View previewPill = new View(this);
+              previewPill.setBackground(box(-1, 0x44000000, 4));
+              previewBox.addView(previewPill, new FrameLayout.LayoutParams(dp(5), dp(46)));
+              edgeCard.addView(previewBox, pblp);
+
+              Runnable syncPreview = () -> {
+                String side = prefs.getString("edge_side", "right");
+                int op = prefs.getInt("edge_opacity", 85);
+                int ht = prefs.getInt("edge_height", 84);
+                int th = prefs.getInt("edge_width", 5);
+                FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) previewPill.getLayoutParams();
+                lp.gravity = ("left".equals(side) ? Gravity.LEFT : Gravity.RIGHT) | Gravity.CENTER_VERTICAL;
+                lp.width = dp(th);
+                lp.height = Math.max(dp(22), Math.min(dp(60), (int) (ht * 0.55f * getResources().getDisplayMetrics().density)));
+                lp.setMargins(dp(4), 0, dp(4), 0);
+                previewPill.setLayoutParams(lp);
+                previewPill.setAlpha(op / 100f);
+              };
+              syncPreview.run();
+
+              LinearLayout sideRow = new LinearLayout(this);
+              sideRow.setGravity(Gravity.CENTER_VERTICAL);
+              sideRow.addView(label("Screen Side", 14, 0xFFE2E8F0, true), new LinearLayout.LayoutParams(0, -2, 1));
+              LinearLayout seg = new LinearLayout(this);
+              seg.setBackground(box(0xFF090B12, 0xFF1F2438, 12));
+              seg.setPadding(dp(3), dp(3), dp(3), dp(3));
+              TextView leftBtn = label("Left", 13, -1, true), rightBtn = label("Right", 13, -1, true);
+              leftBtn.setGravity(Gravity.CENTER); rightBtn.setGravity(Gravity.CENTER);
+              leftBtn.setPadding(dp(18), dp(7), dp(18), dp(7));
+              rightBtn.setPadding(dp(18), dp(7), dp(18), dp(7));
+              Runnable syncSide = () -> {
+                boolean l = "left".equals(prefs.getString("edge_side", "right"));
+                leftBtn.setBackground(box(l ? 0xFF06B6D4 : 0, 0, 9));
+                leftBtn.setTextColor(l ? 0xFF080A12 : 0xFF94A3B8);
+                rightBtn.setBackground(box(!l ? 0xFF06B6D4 : 0, 0, 9));
+                rightBtn.setTextColor(!l ? 0xFF080A12 : 0xFF94A3B8);
+              };
+              syncSide.run();
+              leftBtn.setOnClickListener(v -> { prefs.edit().putString("edge_side", "left").apply(); syncSide.run(); syncPreview.run(); notifyEdgeUpdate(); });
+              rightBtn.setOnClickListener(v -> { prefs.edit().putString("edge_side", "right").apply(); syncSide.run(); syncPreview.run(); notifyEdgeUpdate(); });
+              seg.addView(leftBtn); seg.addView(rightBtn);
+              sideRow.addView(seg);
+              edgeCard.addView(sideRow);
+
+              addSlider(edgeCard, "Bar Opacity", 15, 100, prefs.getInt("edge_opacity", 85), "%", v -> { prefs.edit().putInt("edge_opacity", v).apply(); syncPreview.run(); notifyEdgeUpdate(); });
+              addSlider(edgeCard, "Bar Length", 40, 140, prefs.getInt("edge_height", 84), "dp", v -> { prefs.edit().putInt("edge_height", v).apply(); syncPreview.run(); notifyEdgeUpdate(); });
+              addSlider(edgeCard, "Bar Thickness", 3, 9, prefs.getInt("edge_width", 5), "dp", v -> { prefs.edit().putInt("edge_width", v).apply(); syncPreview.run(); notifyEdgeUpdate(); });
+
+              Switch fadeSwitch = new Switch(this);
+              fadeSwitch.setText("Auto-fade when idle"); fadeSwitch.setTextColor(0xFFE2E8F0); fadeSwitch.setTextSize(14);
+              fadeSwitch.setPadding(0, dp(10), 0, 0);
+              fadeSwitch.setChecked(prefs.getBoolean("edge_autofade", true));
+              fadeSwitch.setOnCheckedChangeListener((b, c) -> { prefs.edit().putBoolean("edge_autofade", c).apply(); notifyEdgeUpdate(); });
+              edgeCard.addView(fadeSwitch);
+              root.addView(edgeCard);
+
+              LinearLayout ah = new LinearLayout(this);
+              ah.setGravity(Gravity.CENTER_VERTICAL);
+              ah.setPadding(dp(4), dp(24), dp(4), dp(10));
+              ah.addView(label("SELECTED APPS", 11, 0xFF64748B, true), new LinearLayout.LayoutParams(0, -2, 1));
+              selectedCountBadge = label("", 12, 0xFF38BDF8, true);
+              selectedCountBadge.setBackground(box(0x2206B6D4, 0x4406B6D4, 12));
+              selectedCountBadge.setPadding(dp(10), dp(4), dp(10), dp(4));
+              ah.addView(selectedCountBadge);
+              root.addView(ah);
+
+              EditText search = new EditText(this);
+              search.setHint("Search installed apps..."); search.setText(currentQuery); search.setSingleLine();
+              search.setTextColor(0xFFF8FAFC); search.setHintTextColor(0xFF64748B); search.setTextSize(14);
+              search.setBackground(box(0xFF111420, 0xFF1F2438, 14));
+              search.setPadding(dp(14), dp(11), dp(14), dp(11));
+              LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-1, -2);
+              slp.setMargins(0, 0, 0, dp(10));
+              root.addView(search, slp);
+
+              appsContainer = new LinearLayout(this);
+              appsContainer.setOrientation(LinearLayout.VERTICAL);
+              root.addView(appsContainer);
+              search.addTextChangedListener(new TextWatcher() {
+                public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+                public void onTextChanged(CharSequence s, int a, int b, int c) { currentQuery = s.toString(); populateApps(); }
+                public void afterTextChanged(Editable s) {}
+              });
+              populateApps();
+
+              ScrollView scroll = new ScrollView(this);
+              scroll.setBackgroundColor(0xFF080A12);
+              scroll.addView(root);
+              setContentView(scroll);
+            }
+
+            void populateApps() {
+              if (appsContainer == null) return;
+              appsContainer.removeAllViews();
+              Set<String> picked = new HashSet<>(prefs.getStringSet("apps", new HashSet<>()));
+              selectedCountBadge.setText(picked.size() + " selected");
+              String q = currentQuery.toLowerCase(Locale.ROOT).trim();
+              List<ResolveInfo> filtered = new ArrayList<>();
+              for (ResolveInfo r : allApps) {
+                String lbl = r.loadLabel(pm).toString();
+                if (q.isEmpty() || lbl.toLowerCase(Locale.ROOT).contains(q) || r.activityInfo.packageName.toLowerCase(Locale.ROOT).contains(q)) filtered.add(r);
               }
-
-              private val sd: Method? by lazy {
-                  try { InputEvent::class.java.getMethod("setDisplayId", Integer.TYPE) } catch (_: Throwable) { null }
+              filtered.sort((a, b) -> {
+                boolean sa = picked.contains(a.activityInfo.packageName), sb = picked.contains(b.activityInfo.packageName);
+                if (sa != sb) return sa ? -1 : 1;
+                return a.loadLabel(pm).toString().compareToIgnoreCase(b.loadLabel(pm).toString());
+              });
+              for (ResolveInfo r : filtered) {
+                String pkg = r.activityInfo.packageName;
+                boolean sel = picked.contains(pkg);
+                LinearLayout row = new LinearLayout(this);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setBackground(box(0xFF111420, sel ? 0x6606B6D4 : 0xFF1B1F30, 14));
+                row.setPadding(dp(12), dp(10), dp(12), dp(10));
+                LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
+                rlp.setMargins(0, 0, 0, dp(8));
+                ImageView iv = new ImageView(this); iv.setImageDrawable(r.loadIcon(pm));
+                LinearLayout.LayoutParams ivp = new LinearLayout.LayoutParams(dp(38), dp(38));
+                ivp.setMargins(0, 0, dp(12), 0);
+                row.addView(iv, ivp);
+                LinearLayout info = new LinearLayout(this);
+                info.setOrientation(LinearLayout.VERTICAL);
+                info.addView(label(r.loadLabel(pm).toString(), 14, 0xFFF8FAFC, true));
+                TextView ptv = label(pkg, 11, 0xFF64748B, false);
+                ptv.setSingleLine(); ptv.setEllipsize(TextUtils.TruncateAt.END);
+                info.addView(ptv);
+                row.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
+                Switch w = new Switch(this);
+                w.setChecked(sel);
+                w.setOnCheckedChangeListener((b, c) -> {
+                  Set<String> set = new HashSet<>(prefs.getStringSet("apps", new HashSet<>()));
+                  if (c) set.add(pkg); else set.remove(pkg);
+                  prefs.edit().putStringSet("apps", set).apply();
+                  selectedCountBadge.setText(set.size() + " selected");
+                  row.setBackground(box(0xFF111420, c ? 0x6606B6D4 : 0xFF1B1F30, 14));
+                });
+                row.setOnClickListener(v -> w.setChecked(!w.isChecked()));
+                row.addView(w);
+                appsContainer.addView(row, rlp);
               }
-
-              private fun send(e: InputEvent, d: Int) {
-                  try {
-                      val (mgr, inj) = inputTarget
-                      if (mgr == null || inj == null) return
-                      sd?.invoke(e, d)
-                      inj.invoke(mgr, e, 0)
-                  } catch (_: Throwable) {}
-              }
-
-              override fun destroy() { System.exit(0) }
-
-              override fun touch(e: MotionEvent, d: Int) {
-                  try {
-                      e.source = InputDevice.SOURCE_TOUCHSCREEN
-                      send(e, d)
-                  } finally {
-                      try { e.recycle() } catch (_: Throwable) {}
-                  }
-              }
-
-              override fun key(code: Int, d: Int) {
-                  val t = SystemClock.uptimeMillis()
-                  for (a in intArrayOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
-                      send(
-                          KeyEvent(
-                              t, t, a, code, 0, 0,
-                              KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0,
-                              InputDevice.SOURCE_KEYBOARD
-                          ),
-                          d
-                      )
-                  }
-              }
-
-              override fun exec(cmd: String) {
-                  Thread {
-                      try { Runtime.getRuntime().exec(arrayOf("sh", "-c", cmd)).waitFor() } catch (_: Throwable) {}
-                  }.start()
-              }
-          }
-          EOF
-
-          cat > $K/Util.kt <<'EOF'
-          package com.sttar.floatdock
-
-          import android.content.Context
-          import android.content.pm.ApplicationInfo
-          import android.content.pm.PackageManager
-          import android.graphics.*
-          import android.graphics.drawable.AdaptiveIconDrawable
-          import android.view.*
-          import android.widget.*
-          import java.util.concurrent.ConcurrentHashMap
-          import rikka.shizuku.Shizuku
-
-          fun Context.dp(v: Int) = (v * resources.displayMetrics.density).toInt()
-
-          object Store {
-              fun p(c: Context) = c.getSharedPreferences("fd", Context.MODE_PRIVATE)
-              fun sel(c: Context) = (p(c).getString("sel", "") ?: "").split("|").filter { it.isNotEmpty() }
-              fun setSel(c: Context, l: Collection<String>) { p(c).edit().putString("sel", l.joinToString("|")).apply() }
-          }
-
-          object Sz {
-              fun ready() = try {
-                  Shizuku.pingBinder() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
-              } catch (_: Throwable) { false }
-          }
-
-          object GameUtil {
-              @Suppress("DEPRECATION")
-              fun isGame(c: Context, pkg: String): Boolean {
-                  return try {
-                      val ai = c.packageManager.getApplicationInfo(pkg, 0)
-                      ai.category == ApplicationInfo.CATEGORY_GAME || (ai.flags and ApplicationInfo.FLAG_IS_GAME) != 0
-                  } catch (_: Exception) {
-                      false
-                  }
-              }
-          }
-
-          // Real app icons, iPhone-style (full-bleed adaptive layers, rounded square)
-          object Ic {
-              private val cache = ConcurrentHashMap<String, Bitmap>()
-              fun get(c: Context, pkg: String, s: Int): Bitmap = cache.getOrPut("$pkg|$s") {
-                  val d = try { c.packageManager.getApplicationIcon(pkg) } catch (_: Exception) { c.packageManager.defaultActivityIcon }
-                  val b = Bitmap.createBitmap(s, s, Bitmap.Config.ARGB_8888)
-                  val cv = Canvas(b)
-                  if (d is AdaptiveIconDrawable) {
-                      val o = s / 4
-                      for (l in listOf(d.background, d.foreground)) { l?.setBounds(-o, -o, s + o, s + o); l?.draw(cv) }
-                  } else { d.setBounds(0, 0, s, s); d.draw(cv) }
-                  b
-              }
-          }
-
-          fun iconView(c: Context, px: Int) = ImageView(c).apply {
-              clipToOutline = true
-              outlineProvider = object : ViewOutlineProvider() {
-                  override fun getOutline(v: View, o: Outline) { o.setRoundRect(0, 0, v.width, v.height, px * 0.225f) }
-              }
-          }
-
-          fun appIcon(c: Context, pkg: String, px: Int) = iconView(c, px).also { it.setImageBitmap(Ic.get(c, pkg, px)) }
-          EOF
-
-          cat > $K/FloatService.kt <<'EOF'
-          package com.sttar.floatdock
-
-          import android.animation.ValueAnimator
-          import android.app.*
-          import android.content.*
-          import android.content.pm.ActivityInfo
-          import android.graphics.*
-          import android.graphics.drawable.GradientDrawable
-          import android.graphics.drawable.Icon
-          import android.hardware.display.DisplayManager
-          import android.hardware.display.VirtualDisplay
-          import android.os.*
-          import android.provider.Settings
-          import android.text.TextUtils
-          import android.view.*
-          import android.widget.*
-          import kotlin.math.abs
-          import kotlin.math.max
-          import kotlin.math.min
-          import rikka.shizuku.Shizuku
-
-          class BootReceiver : BroadcastReceiver() {
-              override fun onReceive(c: Context, i: Intent) {
-                  if (Store.p(c).getBoolean("boot", false) && Settings.canDrawOverlays(c))
-                      c.startForegroundService(Intent(c, FloatService::class.java))
-              }
-          }
-
-          class FloatService : Service() {
-              companion object { @Volatile var running = false; const val MAX = 3 }
-
-              private class Win(val pkg: String, val isGame: Boolean) {
-                  var vd: VirtualDisplay? = null
-                  var surface: Surface? = null
-                  var root: FrameLayout? = null
-                  var body: LinearLayout? = null
-                  var bar: LinearLayout? = null
-                  var fsPill: LinearLayout? = null
-                  var fsBtn: ImageView? = null
-                  var grip: ImageView? = null
-                  var tv: TextureView? = null
-                  var lp: WindowManager.LayoutParams? = null
-                  var display = -1
-                  var hidden = false
-                  var fullscreen = false
-                  var landscape = false
-                  var vdW = 0
-                  var vdH = 0
-                  var dpi = 0
-                  var savedX = 0
-                  var savedY = 0
-                  var savedW = 0
-                  var savedH = 0
-                  var ow = 0
-                  var oh = 0
-                  var resizeRun: Runnable? = null
-              }
-
-              private lateinit var wm: WindowManager
-              private val wins = LinkedHashMap<String, Win>()
-              private val hd = Handler(Looper.getMainLooper())
-              private var bv: View? = null
-              private var panel: View? = null
-              private var wl: PowerManager.WakeLock? = null
-              private val bp = WindowManager.LayoutParams()
-              private val ovType = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-              private val baseFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                  WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                  WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
-                  WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
-
-              // ---- Shizuku shell service (touch injection + commands)
-              private var shell: IShell? = null
-              private val conn = object : ServiceConnection {
-                  override fun onServiceConnected(n: ComponentName, b: IBinder) {
-                      shell = IShell.Stub.asInterface(b)
-                      shell?.exec("settings put global force_resizable_activities 1; settings put global enable_freeform_support 1")
-                  }
-                  override fun onServiceDisconnected(n: ComponentName) { shell = null }
-              }
-              private val args by lazy {
-                  Shizuku.UserServiceArgs(ComponentName(packageName, ShellService::class.java.name))
-                      .daemon(false).processNameSuffix("shell").debuggable(false).version(2)
-              }
-              private val binderL = Shizuku.OnBinderReceivedListener { bindShell() }
-              private fun bindShell() {
-                  if (shell == null && Sz.ready()) try { Shizuku.bindUserService(args, conn) } catch (_: Throwable) {}
-              }
-
-              private fun toast(t: String) = Toast.makeText(this, t, Toast.LENGTH_LONG).show()
-
-              private fun realScreen(): Point {
-                  val pt = Point()
-                  if (Build.VERSION.SDK_INT >= 30) {
-                      val b = wm.maximumWindowMetrics.bounds
-                      pt.set(b.width(), b.height())
-                  } else {
-                      @Suppress("DEPRECATION")
-                      wm.defaultDisplay.getRealSize(pt)
-                  }
-                  return pt
-              }
-
-              private fun screenPortraitBounds(): Pair<Int, Int> {
-                  val pt = realScreen()
-                  return Pair(min(pt.x, pt.y), max(pt.x, pt.y))
-              }
-
-              override fun onBind(i: Intent?): IBinder? = null
-
-              override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
-                  if (i?.action == "STOP") { stopSelf(); return START_NOT_STICKY }
-                  return START_STICKY
-              }
-
-              override fun onCreate() {
-                  super.onCreate()
-                  running = true
-                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
-                  startForeground(1, notif())
-                  if (Store.p(this).getBoolean("wake", true))
-                      wl = (getSystemService(POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "fd:keep").also { it.acquire() }
-                  try { Shizuku.addBinderReceivedListenerSticky(binderL) } catch (_: Throwable) {}
-                  bindShell()
-                  try { addBubble() } catch (_: Exception) { stopSelf() }
-              }
-
-              override fun onDestroy() {
-                  running = false
-                  hidePanel()
-                  wins.values.toList().forEach { closeWin(it) }
-                  try { wm.removeView(bv) } catch (_: Exception) {}
-                  try { Shizuku.removeBinderReceivedListener(binderL); Shizuku.unbindUserService(args, conn, true) } catch (_: Throwable) {}
-                  wl?.let { if (it.isHeld) it.release() }
-                  super.onDestroy()
-              }
-
-              private fun notif(): Notification {
-                  getSystemService(NotificationManager::class.java)
-                      .createNotificationChannel(NotificationChannel("fd", "FloatDock", NotificationManager.IMPORTANCE_LOW))
-                  val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
-                  val stop = PendingIntent.getService(this, 1, Intent(this, FloatService::class.java).setAction("STOP"), PendingIntent.FLAG_IMMUTABLE)
-                  return Notification.Builder(this, "fd")
-                      .setSmallIcon(R.drawable.ic_dock)
-                      .setContentTitle("FloatDock is running")
-                      .setContentText("Tap the bubble to open your apps & games")
-                      .setContentIntent(open).setOngoing(true)
-                      .addAction(Notification.Action.Builder(Icon.createWithResource(this, R.drawable.ic_dock), "Stop", stop).build())
-                      .build()
-              }
-
-              // ---- Bubble
-              private fun addBubble() {
-                  val s = dp(52)
-                  val v = ImageView(this).apply {
-                      setImageResource(R.drawable.ic_dock)
-                      setPadding(dp(12), dp(12), dp(12), dp(12))
-                      background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(0xE61C1C1E.toInt()); setStroke(dp(1), 0x44FFFFFF) }
-                      elevation = dp(6).toFloat()
-                  }
-                  bp.apply {
-                      width = s; height = s; type = ovType
-                      flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
-                      format = PixelFormat.TRANSLUCENT
-                      gravity = Gravity.TOP or Gravity.START
-                      x = Store.p(this@FloatService).getInt("bx", dp(4))
-                      y = Store.p(this@FloatService).getInt("by", dp(240))
-                  }
-                  var dx = 0f; var dy = 0f; var sx = 0; var sy = 0; var moved = false
-                  v.setOnTouchListener { _, e ->
-                      when (e.action) {
-                          MotionEvent.ACTION_DOWN -> { sx = bp.x; sy = bp.y; dx = e.rawX; dy = e.rawY; moved = false }
-                          MotionEvent.ACTION_MOVE -> {
-                              val mx = e.rawX - dx; val my = e.rawY - dy
-                              if (abs(mx) > 12 || abs(my) > 12) moved = true
-                              if (moved) { bp.x = (sx + mx).toInt(); bp.y = (sy + my).toInt(); try { wm.updateViewLayout(v, bp) } catch (_: Exception) {} }
-                          }
-                          MotionEvent.ACTION_UP -> if (moved) snap() else togglePanel()
-                      }
-                      true
-                  }
-                  wm.addView(v, bp)
-                  bv = v
-              }
-
-              private fun raiseBubble() {
-                  val v = bv ?: return
-                  try { wm.removeView(v); wm.addView(v, bp) } catch (_: Exception) {}
-              }
-
-              private fun snap() {
-                  val sw = realScreen().x
-                  val to = if (bp.x + bp.width / 2 < sw / 2) dp(4) else sw - bp.width - dp(4)
-                  ValueAnimator.ofInt(bp.x, to).apply {
-                      duration = 180
-                      addUpdateListener { bp.x = it.animatedValue as Int; try { wm.updateViewLayout(bv, bp) } catch (_: Exception) {} }
-                      start()
-                  }
-                  Store.p(this).edit().putInt("bx", to).putInt("by", bp.y).apply()
-              }
-
-              // ---- App windows (VirtualDisplay rendered into a TextureView)
-              private fun openApp(pkg: String) {
-                  val w = wins[pkg]
-                  if (w != null) { if (w.hidden) showWin(w); return }
-                  if (wins.size >= MAX) { toast("Max $MAX windows (para hindi bumagal ang phone)"); return }
-                  if (!packageManager.hasSystemFeature("android.software.activities_on_secondary_displays"))
-                      toast("Warning: baka hindi suportado ng ROM ang apps sa virtual display")
-                  if (!Sz.ready()) toast("Shizuku off — hindi gagana ang touch sa loob ng window")
-                  bindShell()
-                  createWin(pkg)
-              }
-
-              private fun label(pkg: String) = try {
-                  packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
-              } catch (_: Exception) { pkg }
-
-              private fun calcDpi(fullscreen: Boolean): Int {
-                  val p = Store.p(this)
-                  val base = resources.displayMetrics.densityDpi
-                  return if (fullscreen || !p.getBoolean("compact", true)) base else (base * 0.85f).toInt()
-              }
-
-              private fun cloneScaledTouch(e: MotionEvent, tv: View, win: Win): MotionEvent {
-                  val count = e.pointerCount
-                  val props = arrayOfNulls<MotionEvent.PointerProperties>(count)
-                  val coords = arrayOfNulls<MotionEvent.PointerCoords>(count)
-                  val sx = if (tv.width > 0 && win.vdW > 0) win.vdW.toFloat() / tv.width else 1f
-                  val sy = if (tv.height > 0 && win.vdH > 0) win.vdH.toFloat() / tv.height else 1f
-                  for (i in 0 until count) {
-                      val pp = MotionEvent.PointerProperties()
-                      e.getPointerProperties(i, pp)
-                      props[i] = pp
-                      val pc = MotionEvent.PointerCoords()
-                      e.getPointerCoords(i, pc)
-                      pc.x *= sx
-                      pc.y *= sy
-                      coords[i] = pc
-                  }
-                  return MotionEvent.obtain(
-                      e.downTime,
-                      e.eventTime,
-                      e.action,
-                      count,
-                      props,
-                      coords,
-                      e.metaState,
-                      e.buttonState,
-                      e.xPrecision,
-                      e.yPrecision,
-                      e.deviceId,
-                      e.edgeFlags,
-                      InputDevice.SOURCE_TOUCHSCREEN,
-                      e.flags
-                  )
-              }
-
-              private fun createWin(pkg: String) {
-                  val p = Store.p(this)
-                  val isGame = GameUtil.isGame(this, pkg)
-                  val sizePref = p.getInt("size", 3) // default Full Screen
-                  val autoGame = p.getBoolean("game_auto", true)
-                  val startFull = sizePref == 3 || (isGame && autoGame)
-                  val startLand = isGame && autoGame
-
-                  val (portW, portH) = screenPortraitBounds()
-                  val f = when (sizePref) { 0 -> 0.62f; 1 -> 0.82f; 2 -> 0.96f; else -> 0.88f }
-                  val tb = dp(38)
-
-                  val floatW = (portW * f).toInt() and -2
-                  val floatH = min(floatW * portH / portW, (portH * 0.88f).toInt() - tb) and -2
-                  val floatX = (portW - floatW) / 2 + wins.size * dp(18)
-                  val floatY = dp(52) + wins.size * dp(24)
-
-                  val win = Win(pkg, isGame).apply {
-                      fullscreen = startFull
-                      landscape = startLand
-                      dpi = calcDpi(startFull)
-                      savedW = floatW
-                      savedH = floatH + tb
-                      savedX = floatX
-                      savedY = floatY
-                  }
-
-                  val initW = if (startFull) (if (startLand) portH else portW) else (if (startLand) floatH else floatW)
-                  val initH = if (startFull) (if (startLand) portW else portH) else (if (startLand) floatW + tb else floatH + tb)
-                  val initX = if (startFull) 0 else floatX
-                  val initY = if (startFull) 0 else floatY
-
-                  val keepOn = if (p.getBoolean("game_keep_on", true) && (startFull || isGame))
-                      WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON else 0
-
-                  val lp = WindowManager.LayoutParams(initW, initH, ovType, baseFlags or keepOn, PixelFormat.TRANSLUCENT).apply {
-                      gravity = Gravity.TOP or Gravity.START
-                      x = initX
-                      y = initY
-                      if (startFull && startLand) {
-                          screenOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                      } else if (startFull) {
-                          screenOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                      }
-                  }
-
-                  val root = FrameLayout(this).apply {
-                      background = GradientDrawable().apply {
-                          cornerRadius = if (startFull) 0f else dp(16).toFloat()
-                          setColor(Color.BLACK)
-                          if (!startFull) setStroke(dp(1), 0x55FFFFFF)
-                      }
-                      outlineProvider = ViewOutlineProvider.BACKGROUND
-                      clipToOutline = !startFull
-                  }
-
-                  val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-
-                  fun iconBtn(res: Int, tint: Int, sizeDp: Int = 36, a: () -> Unit) = ImageView(this).apply {
-                      setImageResource(res); setColorFilter(tint)
-                      val pad = dp(8)
-                      setPadding(pad, pad, pad, pad)
-                      setOnClickListener { a() }
-                      layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp))
-                  }
-
-                  // Floating title bar
-                  val bar = LinearLayout(this).apply {
-                      gravity = Gravity.CENTER_VERTICAL
-                      setBackgroundColor(0xFF1C1C1E.toInt())
-                      setPadding(dp(8), 0, dp(2), 0)
-                      visibility = if (startFull) View.GONE else View.VISIBLE
-                  }
-                  bar.addView(appIcon(this, pkg, dp(22)), LinearLayout.LayoutParams(dp(22), dp(22)))
-                  bar.addView(TextView(this).apply {
-                      text = label(pkg) + if (isGame) "  • GAME" else ""
-                      setTextColor(Color.WHITE); textSize = 12f; maxLines = 1
-                      ellipsize = TextUtils.TruncateAt.END; setPadding(dp(8), 0, dp(4), 0)
-                  }, LinearLayout.LayoutParams(0, -2, 1f))
-                  bar.addView(iconBtn(R.drawable.ic_back, Color.WHITE) { shell?.key(KeyEvent.KEYCODE_BACK, win.display) })
-                  bar.addView(iconBtn(R.drawable.ic_rotate, Color.WHITE) { toggleRotate(win) })
-                  val fsBtn = iconBtn(R.drawable.ic_fullscreen, Color.WHITE) { toggleFullscreen(win) }
-                  bar.addView(fsBtn)
-                  bar.addView(iconBtn(R.drawable.ic_minus, Color.WHITE) { hideWin(win) })
-                  bar.addView(iconBtn(R.drawable.ic_close, 0xFFFF453A.toInt()) { closeWin(win) })
-
-                  var ox = 0f; var oy = 0f; var sx = 0; var sy = 0
-                  bar.setOnTouchListener { _, e ->
-                      if (win.fullscreen) return@setOnTouchListener false
-                      when (e.action) {
-                          MotionEvent.ACTION_DOWN -> { sx = lp.x; sy = lp.y; ox = e.rawX; oy = e.rawY }
-                          MotionEvent.ACTION_MOVE -> {
-                              lp.x = (sx + e.rawX - ox).toInt()
-                              lp.y = (sy + e.rawY - oy).toInt()
-                              try { wm.updateViewLayout(root, lp) } catch (_: Exception) {}
-                          }
-                      }
-                      true
-                  }
-
-                  // Compact floating control pill for Full Screen mode (keeps 100% of screen playable)
-                  val fsPill = LinearLayout(this).apply {
-                      orientation = LinearLayout.HORIZONTAL
-                      gravity = Gravity.CENTER_VERTICAL
-                      setPadding(dp(6), dp(2), dp(6), dp(2))
-                      background = GradientDrawable().apply {
-                          cornerRadius = dp(20).toFloat()
-                          setColor(0x991C1C1E.toInt())
-                          setStroke(dp(1), 0x44FFFFFF)
-                      }
-                      visibility = if (startFull) View.VISIBLE else View.GONE
-                      alpha = 0.85f
-                  }
-                  fsPill.addView(iconBtn(R.drawable.ic_back, Color.WHITE, 32) { shell?.key(KeyEvent.KEYCODE_BACK, win.display) })
-                  fsPill.addView(iconBtn(R.drawable.ic_rotate, Color.WHITE, 32) { toggleRotate(win) })
-                  fsPill.addView(iconBtn(R.drawable.ic_exit_fs, Color.WHITE, 32) { toggleFullscreen(win) })
-                  fsPill.addView(iconBtn(R.drawable.ic_minus, Color.WHITE, 32) { hideWin(win) })
-                  fsPill.addView(iconBtn(R.drawable.ic_close, 0xFFFF453A.toInt(), 32) { closeWin(win) })
-
-                  // Content: TextureView is the output Surface of the VirtualDisplay
-                  val tv = TextureView(this)
-                  tv.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                      override fun onSurfaceTextureAvailable(st: SurfaceTexture, sw: Int, sh: Int) {
-                          startVd(win, st, sw, sh, win.dpi)
-                      }
-                      override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, sw: Int, sh: Int) {
-                          win.resizeRun?.let { hd.removeCallbacks(it) }
-                          val r = Runnable {
-                              val nw = sw and -2
-                              val nh = sh and -2
-                              if (nw > 0 && nh > 0) {
-                                  win.vdW = nw
-                                  win.vdH = nh
-                                  st.setDefaultBufferSize(nw, nh)
-                                  try { win.vd?.resize(nw, nh, win.dpi) } catch (_: Exception) {}
-                              }
-                          }
-                          win.resizeRun = r
-                          hd.postDelayed(r, 120)
-                      }
-                      override fun onSurfaceTextureDestroyed(st: SurfaceTexture) = true
-                      override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
-                  }
-
-                  // Touch -> safe cloned & scaled MotionEvent (supports multi-touch & games) -> Shizuku shell
-                  tv.setOnTouchListener { view, e ->
-                      val s = shell
-                      if (win.display >= 0 && s != null) {
-                          val copy = cloneScaledTouch(e, view, win)
-                          try {
-                              s.touch(copy, win.display)
-                          } catch (_: Exception) {
-                          } finally {
-                              try { copy.recycle() } catch (_: Throwable) {}
-                          }
-                      }
-                      true
-                  }
-
-                  val grip = ImageView(this).apply {
-                      setImageResource(R.drawable.ic_resize)
-                      setColorFilter(0xAAFFFFFF.toInt())
-                      setPadding(dp(6), dp(6), dp(6), dp(6))
-                      visibility = if (startFull) View.GONE else View.VISIBLE
-                  }
-                  var rw = 0; var rh = 0; var px = 0f; var py = 0f
-                  grip.setOnTouchListener { _, e ->
-                      if (win.fullscreen) return@setOnTouchListener false
-                      when (e.action) {
-                          MotionEvent.ACTION_DOWN -> { rw = lp.width; rh = lp.height; px = e.rawX; py = e.rawY }
-                          MotionEvent.ACTION_MOVE -> {
-                              lp.width = max(dp(220), rw + (e.rawX - px).toInt())
-                              lp.height = max(dp(260), rh + (e.rawY - py).toInt())
-                              try { wm.updateViewLayout(root, lp) } catch (_: Exception) {}
-                          }
-                      }
-                      true
-                  }
-
-                  val content = FrameLayout(this)
-                  content.addView(tv, FrameLayout.LayoutParams(-1, -1))
-                  content.addView(grip, FrameLayout.LayoutParams(dp(30), dp(30), Gravity.BOTTOM or Gravity.END))
-                  body.addView(bar, LinearLayout.LayoutParams(-1, tb))
-                  body.addView(content, LinearLayout.LayoutParams(-1, 0, 1f))
-
-                  root.addView(body, FrameLayout.LayoutParams(-1, -1))
-                  val pillLp = FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
-                      topMargin = dp(8)
-                  }
-                  root.addView(fsPill, pillLp)
-
-                  win.root = root
-                  win.body = body
-                  win.bar = bar
-                  win.fsPill = fsPill
-                  win.fsBtn = fsBtn
-                  win.grip = grip
-                  win.tv = tv
-                  win.lp = lp
-                  wins[pkg] = win
-
-                  try {
-                      wm.addView(root, lp)
-                  } catch (e: Exception) {
-                      wins.remove(pkg)
-                      toast("Overlay error: ${e.message}")
-                      return
-                  }
-                  hd.postDelayed({ raiseBubble() }, 250)
-              }
-
-              private fun applyWinGeometry(win: Win) {
-                  val lp = win.lp ?: return
-                  val root = win.root ?: return
-                  val p = Store.p(this)
-                  val (portW, portH) = screenPortraitBounds()
-                  win.dpi = calcDpi(win.fullscreen)
-
-                  if (win.fullscreen) {
-                      lp.x = 0
-                      lp.y = 0
-                      lp.width = if (win.landscape) portH else portW
-                      lp.height = if (win.landscape) portW else portH
-                      lp.screenOrientation = if (win.landscape)
-                          ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                      else
-                          ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                      if (p.getBoolean("game_keep_on", true)) lp.flags = lp.flags or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
-                  } else {
-                      lp.x = win.savedX
-                      lp.y = win.savedY
-                      lp.width = win.savedW
-                      lp.height = win.savedH
-                      lp.screenOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                      if (!win.isGame) lp.flags = lp.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON.inv()
-                  }
-
-                  root.background = GradientDrawable().apply {
-                      cornerRadius = if (win.fullscreen) 0f else dp(16).toFloat()
-                      setColor(Color.BLACK)
-                      if (!win.fullscreen) setStroke(dp(1), 0x55FFFFFF)
-                  }
-                  root.clipToOutline = !win.fullscreen
-                  win.bar?.visibility = if (win.fullscreen) View.GONE else View.VISIBLE
-                  win.grip?.visibility = if (win.fullscreen) View.GONE else View.VISIBLE
-                  win.fsPill?.visibility = if (win.fullscreen) View.VISIBLE else View.GONE
-
-                  try { wm.updateViewLayout(root, lp) } catch (_: Exception) {}
-                  raiseBubble()
-              }
-
-              private fun toggleFullscreen(win: Win) {
-                  val lp = win.lp ?: return
-                  if (!win.fullscreen) {
-                      win.savedX = lp.x
-                      win.savedY = lp.y
-                      win.savedW = lp.width
-                      win.savedH = lp.height
-                      win.fullscreen = true
-                  } else {
-                      win.fullscreen = false
-                  }
-                  applyWinGeometry(win)
-              }
-
-              private fun toggleRotate(win: Win) {
-                  val lp = win.lp ?: return
-                  win.landscape = !win.landscape
-                  if (!win.fullscreen) {
-                      val oldW = lp.width
-                      val oldH = lp.height
-                      win.savedW = oldH
-                      win.savedH = oldW
-                  }
-                  applyWinGeometry(win)
-              }
-
-              private fun startVd(win: Win, st: SurfaceTexture, w: Int, h: Int, dpi: Int) {
-                  val nw = w and -2
-                  val nh = h and -2
-                  win.vdW = nw
-                  win.vdH = nh
-                  st.setDefaultBufferSize(nw, nh)
-                  val sf = Surface(st)
-                  win.surface = sf
-                  // PUBLIC | OWN_CONTENT_ONLY | SUPPORTS_TOUCH | ROTATES_WITH_CONTENT | DESTROY_CONTENT_ON_REMOVAL
-                  val flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
-                      DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
-                      (1 shl 6) or (1 shl 7) or (1 shl 8)
-                  try {
-                      val vd = getSystemService(DisplayManager::class.java)
-                          .createVirtualDisplay("fd-${win.pkg}", nw, nh, dpi, sf, flags)
-                          ?: throw IllegalStateException("null display")
-                      win.vd = vd
-                      win.display = vd.display.displayId
-                      hd.postDelayed({ launchOn(win) }, 350)
-                  } catch (e: Exception) {
-                      toast("VirtualDisplay failed: ${e.message}")
-                      closeWin(win)
-                  }
-              }
-
-              private fun launchOn(win: Win) {
-                  val i = packageManager.getLaunchIntentForPackage(win.pkg) ?: return
-                  val cn = i.component?.flattenToShortString() ?: return
-                  val s = shell
-                  if (s != null) {
-                      // shell: am start --display <id>  (NEW_TASK | MULTIPLE_TASK so it opens here even if running elsewhere)
-                      s.exec("am start -n $cn --display ${win.display} --user 0 -f 0x18000000")
-                      return
-                  }
-                  try {
-                      i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
-                      startActivity(i, ActivityOptions.makeBasic().setLaunchDisplayId(win.display).toBundle())
-                  } catch (e: Exception) { toast("Launch failed: ${e.message}") }
-              }
-
-              private fun hideWin(w: Win) {
-                  val l = w.lp ?: return
-                  w.ow = l.width; w.oh = l.height
-                  l.width = 1; l.height = 1
-                  l.screenOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                  l.flags = l.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-                  w.root?.visibility = View.GONE
-                  try { wm.updateViewLayout(w.root, l) } catch (_: Exception) {}
-                  w.hidden = true
-              }
-
-              private fun showWin(w: Win) {
-                  val l = w.lp ?: return
-                  l.width = w.ow; l.height = w.oh
-                  l.flags = l.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
-                  if (w.fullscreen && w.landscape) {
-                      l.screenOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                  } else if (w.fullscreen) {
-                      l.screenOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                  }
-                  w.root?.visibility = View.VISIBLE
-                  try { wm.updateViewLayout(w.root, l) } catch (_: Exception) {}
-                  w.hidden = false
-                  raiseBubble()
-              }
-
-              private fun closeWin(w: Win) {
-                  wins.remove(w.pkg)
-                  w.resizeRun?.let { hd.removeCallbacks(it) }
-                  try { w.vd?.release() } catch (_: Exception) {}
-                  w.root?.let { try { wm.removeView(it) } catch (_: Exception) {} }
-                  try { w.surface?.release() } catch (_: Exception) {}
-              }
-
-              // ---- iPhone-style app & game grid panel
-              private fun togglePanel() { if (panel == null) showPanel() else hidePanel() }
-
-              private fun hidePanel() {
-                  panel?.let { try { wm.removeView(it) } catch (_: Exception) {} }
-                  panel = null
-              }
-
-              private fun chip(t: String, a: (TextView) -> Unit) = TextView(this).apply {
-                  text = t; setTextColor(Color.WHITE); textSize = 13f; gravity = Gravity.CENTER
-                  setPadding(dp(14), dp(8), dp(14), dp(8))
-                  background = GradientDrawable().apply { cornerRadius = dp(20).toFloat(); setColor(0x33FFFFFF) }
-                  setOnClickListener { a(this) }
-              }
-
-              private fun showPanel() {
-                  val apps = Store.sel(this).filter { packageManager.getLaunchIntentForPackage(it) != null }
-                  val sw = realScreen().x
-                  val root = FrameLayout(this).apply { setBackgroundColor(0x66000000); setOnClickListener { hidePanel() } }
-                  val card = LinearLayout(this).apply {
-                      orientation = LinearLayout.VERTICAL
-                      setPadding(dp(14), dp(16), dp(14), dp(14))
-                      background = GradientDrawable().apply { cornerRadius = dp(30).toFloat(); setColor(0xD9242426.toInt()) }
-                      isClickable = true
-                  }
-                  card.addView(TextView(this).apply {
-                      text = "Apps & Games"; setTextColor(Color.WHITE); textSize = 18f; typeface = Typeface.DEFAULT_BOLD
-                      setPadding(dp(6), 0, 0, dp(10))
-                  })
-                  if (apps.isEmpty()) {
-                      card.addView(TextView(this).apply {
-                          text = "Walang napiling apps o games. Buksan ang FloatDock at pumili."
-                          setTextColor(0xFFCCCCCC.toInt()); setPadding(dp(6), dp(6), dp(6), dp(6))
-                      })
-                  } else {
-                      val grid = GridLayout(this).apply { columnCount = 4 }
-                      for (pkg in apps) {
-                          val isGame = GameUtil.isGame(this, pkg)
-                          val cell = LinearLayout(this).apply {
-                              orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
-                              setPadding(dp(4), dp(6), dp(4), dp(6))
-                              addView(appIcon(context, pkg, dp(56)), LinearLayout.LayoutParams(dp(56), dp(56)))
-                              addView(TextView(context).apply {
-                                  text = label(pkg)
-                                  textSize = 11f; maxLines = 1
-                                  setTextColor(
-                                      when {
-                                          wins.containsKey(pkg) -> 0xFF30D158.toInt()
-                                          isGame -> 0xFF64D2FF.toInt()
-                                          else -> Color.WHITE
-                                      }
-                                  )
-                                  ellipsize = TextUtils.TruncateAt.END; gravity = Gravity.CENTER; setPadding(0, dp(4), 0, 0)
-                              }, LinearLayout.LayoutParams(dp(64), LinearLayout.LayoutParams.WRAP_CONTENT))
-                              setOnClickListener { hidePanel(); openApp(pkg) }
-                          }
-                          grid.addView(cell)
-                      }
-                      val sv = ScrollView(this).apply { addView(grid); isVerticalScrollBarEnabled = false }
-                      card.addView(sv, LinearLayout.LayoutParams(-1, if (apps.size > 12) dp(300) else -2))
-                  }
-                  val bar = LinearLayout(this).apply { gravity = Gravity.CENTER; setPadding(0, dp(12), 0, 0) }
-                  bar.addView(chip("Close all") { wins.values.toList().forEach { closeWin(it) }; hidePanel() })
-                  bar.addView(chip("Stop") { stopSelf() }, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(8) })
-                  card.addView(bar)
-                  root.addView(card, FrameLayout.LayoutParams(min(sw - dp(24), dp(330)), -2, Gravity.CENTER))
-                  card.apply { alpha = 0f; scaleX = 0.9f; scaleY = 0.9f; animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(160).start() }
-
-                  val lp = WindowManager.LayoutParams(-1, -1, ovType,
-                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_BLUR_BEHIND,
-                      PixelFormat.TRANSLUCENT)
-                  lp.blurBehindRadius = 40
-                  try { wm.addView(root, lp); panel = root } catch (_: Exception) {}
-              }
+            }
           }
           EOF
+      - name: Write FloatService
+        run: |
+          cat > src/app/prism/FloatService.java <<'EOF'
+          package app.prism;
+          import android.accessibilityservice.AccessibilityService;
+          import android.content.*;
+          import android.content.pm.*;
+          import android.graphics.*;
+          import android.graphics.drawable.*;
+          import android.hardware.display.*;
+          import android.media.AudioManager;
+          import android.os.*;
+          import android.provider.Settings;
+          import android.text.*;
+          import android.view.*;
+          import android.view.accessibility.AccessibilityEvent;
+          import android.widget.*;
+          import java.lang.reflect.Method;
+          import java.util.*;
+          import org.lsposed.hiddenapibypass.HiddenApiBypass;
+          import rikka.shizuku.*;
 
-          cat > $K/MainActivity.kt <<'EOF'
-          package com.sttar.floatdock
+          public class FloatService extends AccessibilityService {
+            WindowManager wm;
+            SharedPreferences prefs;
+            AudioManager audio;
+            FrameLayout bubble;
+            View edgePill, panel;
+            WindowManager.LayoutParams bp;
+            Object input;
+            Method inject;
+            final List<Win> wins = new ArrayList<>();
+            final List<ResolveInfo> shown = new ArrayList<>();
+            final Handler main = new Handler(Looper.getMainLooper());
+            final Runnable fade = () -> applyEdgeVisuals(true);
+            final BroadcastReceiver edgeRx = new BroadcastReceiver() {
+              @Override public void onReceive(Context c, Intent i) { applyEdgeLayout(); }
+            };
 
-          import android.app.Activity
-          import android.content.Intent
-          import android.graphics.Color
-          import android.graphics.Typeface
-          import android.graphics.drawable.ColorDrawable
-          import android.graphics.drawable.GradientDrawable
-          import android.net.Uri
-          import android.os.Build
-          import android.os.Bundle
-          import android.os.PowerManager
-          import android.provider.Settings
-          import android.text.Editable
-          import android.text.TextWatcher
-          import android.view.*
-          import android.widget.*
-          import rikka.shizuku.Shizuku
+            public void onAccessibilityEvent(AccessibilityEvent e) {}
+            public void onInterrupt() {}
+            int dp(float v) { return (int) (v * getResources().getDisplayMetrics().density); }
+            GradientDrawable shape(int color, int stroke, int r) {
+              GradientDrawable g = new GradientDrawable();
+              g.setColor(color);
+              if (stroke != 0) g.setStroke(dp(1), stroke);
+              g.setCornerRadius(dp(r));
+              return g;
+            }
+            TextView text(String s, float sz, int col, boolean bold) {
+              TextView t = new TextView(this);
+              t.setText(s); t.setTextSize(sz); t.setTextColor(col); t.setGravity(Gravity.CENTER);
+              if (bold) t.setTypeface(null, Typeface.BOLD);
+              return t;
+            }
+            ImageView iconBtn(int resId, int tint, int padDp) {
+              ImageView iv = new ImageView(this);
+              iv.setImageResource(resId);
+              iv.setColorFilter(tint, PorterDuff.Mode.SRC_IN);
+              iv.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+              iv.setPadding(dp(padDp), dp(padDp), dp(padDp), dp(padDp));
+              return iv;
+            }
+            void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_SHORT).show(); }
+            WindowManager.LayoutParams params(int w, int h, int type, int flags) {
+              WindowManager.LayoutParams p = new WindowManager.LayoutParams(w, h, type, flags, PixelFormat.TRANSLUCENT);
+              p.gravity = Gravity.TOP | Gravity.LEFT;
+              return p;
+            }
 
-          class AppItem(val label: String, val pkg: String, val isGame: Boolean)
+            @Override protected void onServiceConnected() {
+              HiddenApiBypass.addHiddenApiExemptions("L");
+              wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+              audio = (AudioManager) getSystemService(AUDIO_SERVICE);
+              prefs = getSharedPreferences("prism", 0);
+              IntentFilter f = new IntentFilter("app.prism.UPDATE_EDGE");
+              if (Build.VERSION.SDK_INT >= 33) registerReceiver(edgeRx, f, Context.RECEIVER_NOT_EXPORTED);
+              else registerReceiver(edgeRx, f);
 
-          class MainActivity : Activity() {
-              private var all = listOf<AppItem>()
-              private var shown = listOf<AppItem>()
-              private val sel = LinkedHashSet<String>()
-              private var filterMode = 0 // 0 = All, 1 = Games, 2 = Selected
-              private var searchQuery = ""
-              private lateinit var adapter: BaseAdapter
-              private lateinit var statusBox: LinearLayout
-              private lateinit var count: TextView
-              private lateinit var startBtn: Button
-              private val filterTabs = mutableListOf<TextView>()
-              private val permL = Shizuku.OnRequestPermissionResultListener { _, _ -> runOnUiThread { refresh() } }
-              private val binderL = Shizuku.OnBinderReceivedListener { runOnUiThread { refresh() } }
+              edgePill = new View(this);
+              edgePill.setBackground(shape(-1, 0x55000000, 4));
+              edgePill.setElevation(dp(4));
+              bubble = new FrameLayout(this);
+              bubble.addView(edgePill, new FrameLayout.LayoutParams(dp(5), dp(84), Gravity.RIGHT | Gravity.CENTER_VERTICAL));
+              bp = params(dp(22), dp(110), WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
+              bp.y = prefs.getInt("edge_y", getResources().getDisplayMetrics().heightPixels / 3);
+              setupEdgeTouch();
+              wm.addView(bubble, bp);
+              applyEdgeLayout();
+            }
 
-              override fun onCreate(b: Bundle?) {
-                  super.onCreate(b)
-                  window.statusBarColor = 0xFFF2F2F7.toInt()
-                  @Suppress("DEPRECATION")
-                  window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
-                  sel.addAll(Store.sel(this))
-                  if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 7)
-                  try { Shizuku.addRequestPermissionResultListener(permL); Shizuku.addBinderReceivedListener(binderL) } catch (_: Throwable) {}
+            void applyEdgeVisuals(boolean idle) {
+              if (edgePill == null || prefs == null) return;
+              float base = prefs.getInt("edge_opacity", 85) / 100f;
+              float target = (idle && prefs.getBoolean("edge_autofade", true)) ? Math.max(0.12f, base * 0.45f) : base;
+              edgePill.animate().alpha(target).setDuration(220).start();
+            }
 
-                  val lv = ListView(this)
-                  lv.divider = ColorDrawable(0xFFE5E5EA.toInt()); lv.dividerHeight = 1
-                  lv.setHeaderDividersEnabled(false)
-                  lv.setBackgroundColor(0xFFF2F2F7.toInt())
-                  lv.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
-                  lv.addHeaderView(header(), null, false)
-                  adapter = Ad()
-                  lv.adapter = adapter
-                  setContentView(lv)
+            void applyEdgeLayout() {
+              if (bubble == null || edgePill == null || bp == null) return;
+              int W = getResources().getDisplayMetrics().widthPixels, H = getResources().getDisplayMetrics().heightPixels;
+              String side = prefs.getString("edge_side", "right");
+              int htDp = prefs.getInt("edge_height", 84), wdDp = prefs.getInt("edge_width", 5);
+              bp.width = dp(22); bp.height = dp(htDp + 24);
+              bp.x = "left".equals(side) ? 0 : W - bp.width;
+              bp.y = Math.max(dp(32), Math.min(H - bp.height - dp(32), bp.y));
+              FrameLayout.LayoutParams plp = (FrameLayout.LayoutParams) edgePill.getLayoutParams();
+              plp.width = dp(wdDp); plp.height = dp(htDp);
+              plp.gravity = ("left".equals(side) ? Gravity.LEFT : Gravity.RIGHT) | Gravity.CENTER_VERTICAL;
+              plp.setMargins(dp(3), 0, dp(3), 0);
+              edgePill.setLayoutParams(plp);
+              try { wm.updateViewLayout(bubble, bp); } catch (Exception ignored) {}
+              applyEdgeVisuals(false);
+              main.removeCallbacks(fade); main.postDelayed(fade, 3000);
+            }
 
-                  Thread {
-                      val pm = packageManager
-                      val l = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
-                          .map {
-                              val pkg = it.activityInfo.packageName
-                              AppItem(it.loadLabel(pm).toString(), pkg, GameUtil.isGame(this, pkg))
-                          }
-                          .filter { it.pkg != packageName }
-                          .distinctBy { it.pkg }
-                          .sortedBy { it.label.lowercase() }
-                      l.forEach { Ic.get(this, it.pkg, dp(44)) }
-                      runOnUiThread { all = l; applyFilter() }
-                  }.start()
-              }
-
-              override fun onResume() { super.onResume(); refresh() }
-
-              override fun onDestroy() {
-                  try { Shizuku.removeRequestPermissionResultListener(permL); Shizuku.removeBinderReceivedListener(binderL) } catch (_: Throwable) {}
-                  super.onDestroy()
-              }
-
-              private fun toast(t: String) = Toast.makeText(this, t, Toast.LENGTH_LONG).show()
-
-              private fun card() = LinearLayout(this).apply {
-                  orientation = LinearLayout.VERTICAL
-                  background = GradientDrawable().apply { cornerRadius = dp(16).toFloat(); setColor(Color.WHITE) }
-              }
-
-              private fun sw(t: String, k: String, d: Boolean) = Switch(this).apply {
-                  text = t; textSize = 15f; setPadding(dp(16), dp(12), dp(16), dp(12))
-                  isChecked = Store.p(context).getBoolean(k, d)
-                  setOnCheckedChangeListener { _, v -> Store.p(context).edit().putBoolean(k, v).apply() }
-              }
-
-              private fun applyFilter() {
-                  shown = all.filter { item ->
-                      val passTab = when (filterMode) {
-                          1 -> item.isGame
-                          2 -> item.pkg in sel
-                          else -> true
-                      }
-                      val passSearch = searchQuery.isEmpty() || item.label.lowercase().contains(searchQuery)
-                      passTab && passSearch
+            void setupEdgeTouch() {
+              bubble.setOnTouchListener(new View.OnTouchListener() {
+                float sx, sy; int ox, oy; boolean moved;
+                public boolean onTouch(View v, MotionEvent e) {
+                  float dx = e.getRawX() - sx, dy = e.getRawY() - sy;
+                  int a = e.getAction();
+                  if (a == MotionEvent.ACTION_DOWN) {
+                    sx = e.getRawX(); sy = e.getRawY(); ox = bp.x; oy = bp.y; moved = false;
+                    main.removeCallbacks(fade); applyEdgeVisuals(false);
+                  } else if (a == MotionEvent.ACTION_MOVE) {
+                    if (Math.abs(dx) + Math.abs(dy) > dp(8)) moved = true;
+                    if (moved) {
+                      int W = getResources().getDisplayMetrics().widthPixels, H = getResources().getDisplayMetrics().heightPixels;
+                      bp.x = Math.max(0, Math.min(W - bp.width, ox + (int) dx));
+                      bp.y = Math.max(dp(32), Math.min(H - bp.height - dp(32), oy + (int) dy));
+                      wm.updateViewLayout(bubble, bp);
+                    }
+                  } else if (a == MotionEvent.ACTION_UP) {
+                    if (moved) {
+                      int W = getResources().getDisplayMetrics().widthPixels;
+                      prefs.edit().putString("edge_side", (bp.x + bp.width / 2 < W / 2) ? "left" : "right").putInt("edge_y", bp.y).apply();
+                      applyEdgeLayout();
+                    } else open();
+                    main.postDelayed(fade, 3000);
                   }
-                  adapter.notifyDataSetChanged()
+                  return true;
+                }
+              });
+            }
+
+            void drag(View handle, View window, WindowManager.LayoutParams lp, Runnable click, boolean[] lockRef) {
+              handle.setOnTouchListener(new View.OnTouchListener() {
+                float sx, sy; int ox, oy; boolean moved;
+                public boolean onTouch(View v, MotionEvent e) {
+                  if (lockRef != null && lockRef[0]) return true;
+                  float dx = e.getRawX() - sx, dy = e.getRawY() - sy;
+                  int a = e.getAction();
+                  if (a == MotionEvent.ACTION_DOWN) { sx = e.getRawX(); sy = e.getRawY(); ox = lp.x; oy = lp.y; moved = false; }
+                  else if (a == MotionEvent.ACTION_MOVE) {
+                    if (Math.abs(dx) + Math.abs(dy) > dp(7)) moved = true;
+                    if (moved) {
+                      int W = getResources().getDisplayMetrics().widthPixels, H = getResources().getDisplayMetrics().heightPixels;
+                      lp.x = Math.max(-lp.width / 2, Math.min(W - lp.width / 2, ox + (int) dx));
+                      lp.y = Math.max(0, Math.min(H - dp(48), oy + (int) dy));
+                      wm.updateViewLayout(window, lp);
+                    }
+                  } else if (a == MotionEvent.ACTION_UP) { if (!moved && click != null) click.run(); }
+                  return true;
+                }
+              });
+            }
+
+            void filter(String q) {
+              shown.clear();
+              PackageManager pm = getPackageManager();
+              Set<String> picked = prefs.getStringSet("apps", new HashSet<>());
+              String lq = q.toLowerCase(Locale.ROOT);
+              for (ResolveInfo r : pm.queryIntentActivities(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0))
+                if (picked.contains(r.activityInfo.packageName) && r.loadLabel(pm).toString().toLowerCase(Locale.ROOT).contains(lq)) shown.add(r);
+              shown.sort(new ResolveInfo.DisplayNameComparator(pm));
+            }
+
+            Win findWin(String pkg) { for (Win w : wins) if (w.pkg.equals(pkg)) return w; return null; }
+
+            int volPercent() {
+              if (audio == null) return 0;
+              int cur = audio.getStreamVolume(AudioManager.STREAM_MUSIC), max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+              return max > 0 ? (cur * 100 / max) : 0;
+            }
+
+            void adjustFloatVolume(int dir, TextView volLabel) {
+              if (audio == null) return;
+              if (wins.isEmpty()) { toast("Open a floating app first"); return; }
+              audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, dir, AudioManager.FLAG_SHOW_UI);
+              if (volLabel != null) volLabel.setText(volPercent() + "%");
+            }
+
+            void open() {
+              if (panel != null) return;
+              filter("");
+              boolean isLeft = "left".equals(prefs.getString("edge_side", "right"));
+              int W = getResources().getDisplayMetrics().widthPixels, H = getResources().getDisplayMetrics().heightPixels;
+
+              FrameLayout root = new FrameLayout(this) {
+                @Override public boolean dispatchKeyEvent(KeyEvent e) {
+                  if (e.getKeyCode() != KeyEvent.KEYCODE_BACK) return super.dispatchKeyEvent(e);
+                  if (e.getAction() == KeyEvent.ACTION_UP) close();
+                  return true;
+                }
+              };
+              root.setBackgroundColor(0x88000000);
+              root.setOnClickListener(v -> close());
+
+              LinearLayout card = new LinearLayout(this);
+              card.setOrientation(LinearLayout.VERTICAL);
+              card.setBackground(shape(0xF50E111B, 0xFF23293E, 24));
+              card.setPadding(dp(14), dp(14), dp(14), dp(14));
+              card.setClickable(true); card.setElevation(dp(12));
+
+              LinearLayout topBar = new LinearLayout(this);
+              topBar.setGravity(Gravity.CENTER_VERTICAL); topBar.setPadding(dp(2), 0, 0, dp(10));
+              ImageView logo = new ImageView(this); logo.setImageResource(R.drawable.icon);
+              LinearLayout.LayoutParams lgp = new LinearLayout.LayoutParams(dp(26), dp(26)); lgp.setMargins(0, 0, dp(8), 0);
+              topBar.addView(logo, lgp);
+              TextView titleTv = text("Prism", 18, -1, true); titleTv.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
+              topBar.addView(titleTv, new LinearLayout.LayoutParams(0, -2, 1));
+              if (!wins.isEmpty()) {
+                TextView activeTv = text(wins.size() + " active", 11, 0xFF4ADE80, true);
+                activeTv.setBackground(shape(0x2222C55E, 0x5522C55E, 12)); activeTv.setPadding(dp(9), dp(4), dp(9), dp(4));
+                LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(-2, -2); alp.setMargins(0, 0, dp(6), 0);
+                topBar.addView(activeTv, alp);
+              }
+              ImageView flipBtn = iconBtn(R.drawable.ic_swap, 0xFF38BDF8, 7);
+              flipBtn.setBackground(shape(0xFF181D2E, 0xFF28304A, 10));
+              flipBtn.setOnClickListener(v -> { prefs.edit().putString("edge_side", isLeft ? "right" : "left").apply(); applyEdgeLayout(); close(); open(); });
+              LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(dp(34), dp(34)); flp.setMargins(0, 0, dp(6), 0);
+              topBar.addView(flipBtn, flp);
+              ImageView gearBtn = iconBtn(R.drawable.ic_settings, 0xFFE2E8F0, 7);
+              gearBtn.setBackground(shape(0xFF181D2E, 0xFF28304A, 10));
+              gearBtn.setOnClickListener(v -> { close(); startActivity(new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); });
+              topBar.addView(gearBtn, new LinearLayout.LayoutParams(dp(34), dp(34)));
+              card.addView(topBar);
+
+              EditText search = new EditText(this);
+              search.setHint("Search selected apps..."); search.setSingleLine(); search.setTextSize(13);
+              search.setTextColor(0xFFF8FAFC); search.setHintTextColor(0xFF64748B);
+              search.setBackground(shape(0xFF171B2A, 0xFF262D45, 14));
+              search.setPadding(dp(12), dp(9), dp(12), dp(9));
+              card.addView(search, -1, -2);
+
+              BaseAdapter adapter = new BaseAdapter() {
+                public int getCount() { return shown.size(); }
+                public Object getItem(int i) { return shown.get(i); }
+                public long getItemId(int i) { return i; }
+                public View getView(int i, View old, ViewGroup parent) {
+                  ResolveInfo r = shown.get(i);
+                  Win running = findWin(r.activityInfo.packageName);
+                  LinearLayout item = new LinearLayout(FloatService.this);
+                  item.setOrientation(LinearLayout.VERTICAL); item.setGravity(Gravity.CENTER); item.setPadding(dp(4), dp(6), dp(4), dp(6));
+                  if (running != null) item.setBackground(shape(0x2206B6D4, 0x6606B6D4, 14));
+                  ImageView iv = new ImageView(FloatService.this); iv.setImageDrawable(r.loadIcon(getPackageManager()));
+                  item.addView(iv, new LinearLayout.LayoutParams(dp(44), dp(44)));
+                  TextView tv = text(r.loadLabel(getPackageManager()).toString(), 11,
+                      running != null ? (running.minimized ? 0xFFFBBF24 : 0xFF4ADE80) : 0xFFE2E8F0, running != null);
+                  tv.setSingleLine(); tv.setEllipsize(TextUtils.TruncateAt.END); tv.setPadding(0, dp(5), 0, 0);
+                  item.addView(tv, -1, -2);
+                  return item;
+                }
+              };
+              GridView grid = new GridView(this);
+              grid.setNumColumns(4); grid.setVerticalSpacing(dp(10)); grid.setHorizontalSpacing(dp(6));
+              grid.setPadding(0, dp(12), 0, dp(10)); grid.setAdapter(adapter);
+              grid.setOnItemClickListener((p, v, i, id) -> {
+                ResolveInfo r = shown.get(i); close();
+                Win ex = findWin(r.activityInfo.packageName);
+                if (ex != null && ex.minimized) ex.restore(); else launch(r);
+              });
+              card.addView(grid, new LinearLayout.LayoutParams(-1, 0, 1));
+              if (shown.isEmpty()) {
+                TextView empty = text("No apps selected yet. Open Prism settings to add apps.", 12, 0xFF94A3B8, false);
+                empty.setPadding(0, dp(8), 0, dp(12)); card.addView(empty, -1, -2);
               }
 
-              private fun styleTabs() {
-                  filterTabs.forEachIndexed { i, tv ->
-                      val active = i == filterMode
-                      tv.setTextColor(if (active) Color.WHITE else 0xFF1C1C1E.toInt())
-                      tv.background = GradientDrawable().apply {
-                          cornerRadius = dp(18).toFloat()
-                          setColor(if (active) 0xFF0A84FF.toInt() else Color.WHITE)
-                      }
+              LinearLayout volRow = new LinearLayout(this);
+              volRow.setGravity(Gravity.CENTER_VERTICAL); volRow.setBackground(shape(0xFF171B2A, 0xFF252C42, 14));
+              volRow.setPadding(dp(8), dp(6), dp(8), dp(6));
+              LinearLayout.LayoutParams vrlp = new LinearLayout.LayoutParams(-1, -2); vrlp.setMargins(0, dp(4), 0, dp(8));
+              ImageView vDown = iconBtn(R.drawable.ic_vol_down, -1, 7), vMute = iconBtn(R.drawable.ic_vol_mute, 0xFF38BDF8, 7), vUp = iconBtn(R.drawable.ic_vol_up, -1, 7);
+              for (ImageView b : new ImageView[]{vDown, vMute, vUp}) b.setBackground(shape(0xFF22283C, 0, 10));
+              TextView volLbl = text(volPercent() + "%", 12, 0xFFE2E8F0, true);
+              vDown.setOnClickListener(v -> adjustFloatVolume(AudioManager.ADJUST_LOWER, volLbl));
+              vMute.setOnClickListener(v -> adjustFloatVolume(AudioManager.ADJUST_TOGGLE_MUTE, volLbl));
+              vUp.setOnClickListener(v -> adjustFloatVolume(AudioManager.ADJUST_RAISE, volLbl));
+              volRow.addView(vDown, new LinearLayout.LayoutParams(dp(42), dp(34)));
+              volRow.addView(volLbl, new LinearLayout.LayoutParams(0, -2, 1));
+              volRow.addView(vMute, new LinearLayout.LayoutParams(dp(40), dp(34)));
+              LinearLayout.LayoutParams vulp = new LinearLayout.LayoutParams(dp(42), dp(34)); vulp.setMargins(dp(6), 0, 0, 0);
+              volRow.addView(vUp, vulp);
+              card.addView(volRow, vrlp);
+
+              LinearLayout brRow = new LinearLayout(this);
+              brRow.setGravity(Gravity.CENTER_VERTICAL); brRow.setBackground(shape(0xFF171B2A, 0xFF252C42, 14));
+              brRow.setPadding(dp(10), dp(5), dp(10), dp(5));
+              LinearLayout.LayoutParams brlp = new LinearLayout.LayoutParams(-1, -2); brlp.setMargins(0, 0, 0, dp(8));
+              brRow.addView(iconBtn(R.drawable.ic_brightness, 0xFFFBBF24, 2), new LinearLayout.LayoutParams(dp(22), dp(22)));
+              SeekBar brSeek = new SeekBar(this); brSeek.setMax(245);
+              int curBr = 128; try { curBr = Settings.System.getInt(getContentResolver(), Settings.System.SCREEN_BRIGHTNESS); } catch (Exception ignored) {}
+              brSeek.setProgress(Math.max(0, curBr - 10));
+              brSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                public void onProgressChanged(SeekBar s, int p, boolean u) { if (u && MainActivity.shizukuReady()) shell("settings put system screen_brightness_mode 0; settings put system screen_brightness " + (p + 10)); }
+                public void onStartTrackingTouch(SeekBar s) {}
+                public void onStopTrackingTouch(SeekBar s) {}
+              });
+              brRow.addView(brSeek, new LinearLayout.LayoutParams(0, -2, 1));
+              card.addView(brRow, brlp);
+
+              if (!wins.isEmpty()) {
+                LinearLayout wc = new LinearLayout(this);
+                LinearLayout.LayoutParams wclp = new LinearLayout.LayoutParams(-1, -2); wclp.setMargins(0, 0, 0, dp(8));
+                TextView minAll = text("Minimize All", 12, 0xFFFBBF24, true); minAll.setBackground(shape(0x22F59E0B, 0x44F59E0B, 10)); minAll.setPadding(0, dp(8), 0, dp(8));
+                minAll.setOnClickListener(v -> { close(); for (Win w : new ArrayList<>(wins)) if (!w.minimized) w.minimize(); });
+                TextView closeAll = text("Close All", 12, 0xFFF87171, true); closeAll.setBackground(shape(0x22EF4444, 0x44EF4444, 10)); closeAll.setPadding(0, dp(8), 0, dp(8));
+                closeAll.setOnClickListener(v -> { close(); for (Win w : new ArrayList<>(wins)) w.destroy(); });
+                LinearLayout.LayoutParams p1 = new LinearLayout.LayoutParams(0, -2, 1); p1.setMargins(0, 0, dp(4), 0);
+                LinearLayout.LayoutParams p2 = new LinearLayout.LayoutParams(0, -2, 1); p2.setMargins(dp(4), 0, 0, 0);
+                wc.addView(minAll, p1); wc.addView(closeAll, p2);
+                card.addView(wc, wclp);
+              }
+
+              LinearLayout row = new LinearLayout(this);
+              int[] icons = {R.drawable.ic_home, R.drawable.ic_notifications, R.drawable.ic_screenshot, R.drawable.ic_lock};
+              int[] actions = {GLOBAL_ACTION_HOME, GLOBAL_ACTION_NOTIFICATIONS, GLOBAL_ACTION_TAKE_SCREENSHOT, GLOBAL_ACTION_LOCK_SCREEN};
+              for (int i = 0; i < 4; i++) {
+                int action = actions[i];
+                ImageView btn = iconBtn(icons[i], 0xFFCBD5E1, 9);
+                btn.setBackground(shape(0xFF181D2E, 0xFF28304A, 12));
+                btn.setOnClickListener(v -> { close(); main.postDelayed(() -> performGlobalAction(action), 260); });
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(40), 1); lp.setMargins(dp(3), 0, dp(3), 0);
+                row.addView(btn, lp);
+              }
+              card.addView(row, -1, -2);
+
+              search.addTextChangedListener(new TextWatcher() {
+                public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+                public void onTextChanged(CharSequence s, int a, int b, int c) { filter(s.toString()); adapter.notifyDataSetChanged(); }
+                public void afterTextChanged(Editable s) {}
+              });
+              FrameLayout.LayoutParams cp = new FrameLayout.LayoutParams(Math.min(dp(340), (int) (W * 0.88f)), (int) (H * 0.76f));
+              cp.gravity = (isLeft ? Gravity.LEFT : Gravity.RIGHT) | Gravity.CENTER_VERTICAL;
+              cp.setMargins(dp(12), 0, dp(12), 0);
+              root.addView(card, cp);
+              panel = root;
+              wm.addView(panel, params(-1, -1, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, 0));
+            }
+
+            void close() {
+              if (panel != null) { try { wm.removeView(panel); } catch (Exception ignored) {} panel = null; }
+            }
+
+            void launch(ResolveInfo r) {
+              if (!Settings.canDrawOverlays(this)) { toast("Allow Display over other apps in Prism"); return; }
+              if (!MainActivity.shizukuReady()) { toast("Start Shizuku and allow Prism"); return; }
+              if (wins.size() >= 3) { toast("Close a floating window first (max 3)"); return; }
+              try {
+                if (input == null) {
+                  input = Class.forName("android.hardware.input.IInputManager$Stub").getMethod("asInterface", IBinder.class)
+                      .invoke(null, new ShizukuBinderWrapper(SystemServiceHelper.getSystemService("input")));
+                  inject = input.getClass().getMethod("injectInputEvent", InputEvent.class, int.class);
+                }
+                wins.add(new Win(r));
+              } catch (Exception e) { toast("Couldn't open: " + e.getMessage()); }
+            }
+
+            void shell(String cmd) {
+              try {
+                Method m = Shizuku.class.getDeclaredMethod("newProcess", String[].class, String[].class, String.class);
+                m.setAccessible(true); m.invoke(null, new String[]{"sh", "-c", cmd}, null, null);
+              } catch (Exception e) { toast("Shizuku error"); }
+            }
+
+            class Win implements SurfaceHolder.Callback {
+              final String pkg, component, label;
+              final Drawable iconDrawable;
+              final LinearLayout root = new LinearLayout(FloatService.this);
+              final WindowManager.LayoutParams lp;
+              final int dpi = (int) (getResources().getDisplayMetrics().densityDpi * 0.72f);
+              VirtualDisplay display;
+              View miniIcon; WindowManager.LayoutParams miniLp;
+              boolean minimized = false;
+              final boolean[] locked = {false};
+              int opacityStep = 0, snapStep = 0, sw, sh;
+              final float[] opacities = {1.0f, 0.78f, 0.50f};
+              final Runnable resize = () -> { if (display != null && sw > 0 && sh > 0) display.resize(sw, sh, dpi); };
+
+              Win(ResolveInfo r) {
+                PackageManager pm = getPackageManager();
+                pkg = r.activityInfo.packageName; component = pkg + "/" + r.activityInfo.name;
+                label = r.loadLabel(pm).toString(); iconDrawable = r.loadIcon(pm);
+                int W = getResources().getDisplayMetrics().widthPixels, H = getResources().getDisplayMetrics().heightPixels;
+                lp = params((int) (W * 0.76f), (int) (H * 0.54f), WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL);
+                lp.x = (int) (W * 0.12f) + wins.size() * dp(16); lp.y = (int) (H * 0.14f) + wins.size() * dp(22);
+
+                root.setOrientation(LinearLayout.VERTICAL);
+                root.setBackground(shape(0xFF0F1320, 0xFF29324D, 20));
+                root.setPadding(dp(3), dp(3), dp(3), dp(3)); root.setElevation(dp(12));
+
+                LinearLayout topBar = new LinearLayout(FloatService.this);
+                topBar.setGravity(Gravity.CENTER_VERTICAL); topBar.setBackground(shape(0xFF171D2F, 0, 16));
+                topBar.setPadding(dp(8), 0, dp(4), 0);
+                ImageView iv = new ImageView(FloatService.this); iv.setImageDrawable(iconDrawable);
+                LinearLayout.LayoutParams ivp = new LinearLayout.LayoutParams(dp(18), dp(18)); ivp.setMargins(0, 0, dp(6), 0);
+                topBar.addView(iv, ivp);
+                TextView title = text(label, 12, 0xFFF1F5F9, true);
+                title.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL); title.setSingleLine(); title.setEllipsize(TextUtils.TruncateAt.END);
+                topBar.addView(title, new LinearLayout.LayoutParams(0, -1, 1));
+
+                ImageView pinBtn = iconBtn(R.drawable.ic_pin, 0xFF64748B, 8);
+                ImageView snapBtn = iconBtn(R.drawable.ic_snap, 0xFFA5B4FC, 8);
+                ImageView alphaBtn = iconBtn(R.drawable.ic_opacity, 0xFFA5B4FC, 8);
+                ImageView rotBtn = iconBtn(R.drawable.ic_rotate, 0xFF38BDF8, 8);
+                ImageView minBtn = iconBtn(R.drawable.ic_minimize, 0xFFFBBF24, 8);
+                ImageView closeBtn = iconBtn(R.drawable.ic_close, 0xFFF87171, 8);
+                for (ImageView b : new ImageView[]{pinBtn, snapBtn, alphaBtn, rotBtn, minBtn, closeBtn}) topBar.addView(b, new LinearLayout.LayoutParams(dp(33), -1));
+                root.addView(topBar, -1, dp(38));
+
+                SurfaceView view = new SurfaceView(FloatService.this);
+                view.getHolder().addCallback(this);
+                view.setOnTouchListener((v, e) -> { touch(e); return true; });
+                LinearLayout.LayoutParams svp = new LinearLayout.LayoutParams(-1, 0, 1); svp.setMargins(dp(1), dp(2), dp(1), dp(2));
+                root.addView(view, svp);
+
+                LinearLayout botBar = new LinearLayout(FloatService.this);
+                botBar.setGravity(Gravity.CENTER_VERTICAL); botBar.setBackground(shape(0xFF171D2F, 0, 16));
+                ImageView back = iconBtn(R.drawable.ic_back, 0xFFE2E8F0, 8);
+                ImageView vDown = iconBtn(R.drawable.ic_vol_down, 0xFFE2E8F0, 9);
+                ImageView fullBtn = iconBtn(R.drawable.ic_fullscreen, 0xFF38BDF8, 9);
+                View gripPill = new View(FloatService.this); gripPill.setBackground(shape(0xFF475569, 0, 4));
+                FrameLayout gripWrap = new FrameLayout(FloatService.this);
+                gripWrap.addView(gripPill, new FrameLayout.LayoutParams(dp(38), dp(4), Gravity.CENTER));
+                ImageView vUp = iconBtn(R.drawable.ic_vol_up, 0xFFE2E8F0, 9);
+                ImageView size = iconBtn(R.drawable.ic_resize, 0xFF38BDF8, 9);
+                botBar.addView(back, new LinearLayout.LayoutParams(dp(40), -1));
+                botBar.addView(vDown, new LinearLayout.LayoutParams(dp(38), -1));
+                botBar.addView(fullBtn, new LinearLayout.LayoutParams(dp(38), -1));
+                botBar.addView(gripWrap, new LinearLayout.LayoutParams(0, -1, 1));
+                botBar.addView(vUp, new LinearLayout.LayoutParams(dp(38), -1));
+                botBar.addView(size, new LinearLayout.LayoutParams(dp(40), -1));
+                root.addView(botBar, -1, dp(38));
+
+                pinBtn.setOnClickListener(v -> { locked[0] = !locked[0]; pinBtn.setColorFilter(locked[0] ? 0xFFFBBF24 : 0xFF64748B, PorterDuff.Mode.SRC_IN); toast(locked[0] ? "Window locked" : "Window unlocked"); });
+                snapBtn.setOnClickListener(v -> snap());
+                alphaBtn.setOnClickListener(v -> { opacityStep = (opacityStep + 1) % opacities.length; root.setAlpha(opacities[opacityStep]); });
+                rotBtn.setOnClickListener(v -> rotate());
+                minBtn.setOnClickListener(v -> minimize());
+                closeBtn.setOnClickListener(v -> destroy());
+                back.setOnClickListener(v -> { if (display != null) shell("input -d " + display.getDisplay().getDisplayId() + " keyevent 4"); });
+                vDown.setOnClickListener(v -> adjustFloatVolume(AudioManager.ADJUST_LOWER, null));
+                vUp.setOnClickListener(v -> adjustFloatVolume(AudioManager.ADJUST_RAISE, null));
+                fullBtn.setOnClickListener(v -> { shell("am start -n '" + component + "'"); destroy(); });
+                drag(title, root, lp, null, locked);
+                drag(gripWrap, root, lp, null, locked);
+                size.setOnTouchListener(new View.OnTouchListener() {
+                  float sx, sy; int ow, oh;
+                  public boolean onTouch(View v, MotionEvent e) {
+                    if (locked[0]) return true;
+                    if (e.getAction() == MotionEvent.ACTION_DOWN) { sx = e.getRawX(); sy = e.getRawY(); ow = lp.width; oh = lp.height; }
+                    else if (e.getAction() == MotionEvent.ACTION_MOVE) {
+                      int maxW = getResources().getDisplayMetrics().widthPixels - dp(12), maxH = getResources().getDisplayMetrics().heightPixels - dp(40);
+                      lp.width = Math.max(dp(210), Math.min(maxW, ow + (int) (e.getRawX() - sx)));
+                      lp.height = Math.max(dp(240), Math.min(maxH, oh + (int) (e.getRawY() - sy)));
+                      wm.updateViewLayout(root, lp);
+                    }
+                    return true;
                   }
+                });
+                wm.addView(root, lp);
               }
 
-              private fun header(): View {
-                  val h = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(12), dp(16), dp(4)) }
-                  h.addView(TextView(this).apply { text = "FloatDock"; textSize = 32f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.BLACK) })
-                  h.addView(TextView(this).apply { text = "Full screen & floating virtual screens for apps & games"; textSize = 14f; setTextColor(0xFF6B6B70.toInt()); setPadding(0, 0, 0, dp(12)) })
-                  statusBox = card()
-                  h.addView(statusBox)
-                  startBtn = Button(this).apply { isAllCaps = false; textSize = 16f; setOnClickListener { toggleService() } }
-                  h.addView(startBtn, LinearLayout.LayoutParams(-1, dp(52)).apply { topMargin = dp(12) })
-
-                  val set = card()
-                  set.addView(sw("Auto Full Screen & Landscape for games", "game_auto", true))
-                  set.addView(sw("Keep screen on while playing / full screen", "game_keep_on", true))
-                  set.addView(sw("Compact density in floating mode", "compact", true))
-                  set.addView(sw("Keep CPU awake when screen is off", "wake", true))
-                  set.addView(sw("Start on boot", "boot", false))
-                  set.addView(TextView(this).apply { text = "Default window mode"; textSize = 15f; setPadding(dp(16), dp(8), dp(16), 0) })
-                  val rg = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL; setPadding(dp(12), dp(4), dp(12), dp(10)) }
-                  listOf("Small", "Med", "Large", "Full").forEachIndexed { i, t ->
-                      rg.addView(RadioButton(this).apply { id = 100 + i; text = t; textSize = 13f })
-                  }
-                  rg.check(100 + Store.p(this).getInt("size", 3))
-                  rg.setOnCheckedChangeListener { _, id -> Store.p(this).edit().putInt("size", id - 100).apply() }
-                  set.addView(rg)
-                  h.addView(set, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
-
-                  count = TextView(this).apply { textSize = 13f; setTextColor(0xFF6B6B70.toInt()); setPadding(dp(4), dp(16), 0, dp(6)) }
-                  h.addView(count)
-                  updCount()
-
-                  val tabs = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, 0, 0, dp(8)) }
-                  filterTabs.clear()
-                  listOf("All", "Games", "Selected").forEachIndexed { i, label ->
-                      val tab = TextView(this).apply {
-                          text = label; textSize = 13f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
-                          setPadding(dp(16), dp(8), dp(16), dp(8))
-                          setOnClickListener {
-                              filterMode = i
-                              styleTabs()
-                              applyFilter()
-                          }
-                      }
-                      filterTabs.add(tab)
-                      tabs.addView(tab, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(8) })
-                  }
-                  styleTabs()
-                  h.addView(tabs)
-
-                  val q = EditText(this).apply {
-                      hint = "Search apps or games"; setSingleLine(); textSize = 15f; setPadding(dp(16), 0, dp(16), 0)
-                      background = GradientDrawable().apply { cornerRadius = dp(12).toFloat(); setColor(Color.WHITE) }
-                  }
-                  q.addTextChangedListener(object : TextWatcher {
-                      override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
-                      override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
-                      override fun afterTextChanged(s: Editable?) {
-                          searchQuery = s.toString().trim().lowercase()
-                          applyFilter()
-                      }
-                  })
-                  h.addView(q, LinearLayout.LayoutParams(-1, dp(44)).apply { bottomMargin = dp(8) })
-                  return h
+              void snap() {
+                if (locked[0]) return;
+                int W = getResources().getDisplayMetrics().widthPixels, H = getResources().getDisplayMetrics().heightPixels;
+                snapStep = (snapStep + 1) % 3;
+                if (snapStep == 1) { lp.width = W - dp(16); lp.height = (int) (H * 0.45f); lp.x = dp(8); lp.y = dp(32); }
+                else if (snapStep == 2) { lp.width = W - dp(16); lp.height = (int) (H * 0.45f); lp.x = dp(8); lp.y = (int) (H * 0.51f); }
+                else { lp.width = (int) (W * 0.76f); lp.height = (int) (H * 0.54f); lp.x = (int) (W * 0.12f); lp.y = (int) (H * 0.16f); }
+                wm.updateViewLayout(root, lp);
               }
 
-              private fun updCount() {
-                  val gameCount = sel.count { GameUtil.isGame(this, it) }
-                  count.text = if (gameCount > 0)
-                      "${sel.size} selected ($gameCount games) — tap to toggle"
-                  else
-                      "${sel.size} apps in your dock — tap to select"
+              void rotate() {
+                if (locked[0]) return;
+                int W = getResources().getDisplayMetrics().widthPixels, H = getResources().getDisplayMetrics().heightPixels;
+                lp.width = Math.max(dp(210), Math.min(W - dp(16), lp.height));
+                lp.height = Math.max(dp(210), Math.min(H - dp(48), lp.width));
+                lp.x = Math.max(0, Math.min(W - lp.width, lp.x));
+                lp.y = Math.max(0, Math.min(H - lp.height, lp.y));
+                wm.updateViewLayout(root, lp);
               }
 
-              private fun row(t: String, ok: Boolean, btn: String, a: () -> Unit = {}) = LinearLayout(this).apply {
-                  gravity = Gravity.CENTER_VERTICAL; setPadding(dp(16), dp(8), dp(12), dp(8))
-                  addView(TextView(context).apply {
-                      text = (if (ok) "●  " else "○  ") + t; textSize = 15f
-                      setTextColor(if (ok) 0xFF1C8C3C.toInt() else if (btn.isEmpty()) 0xFFD70015.toInt() else Color.BLACK)
-                  }, LinearLayout.LayoutParams(0, -2, 1f))
-                  if (!ok && btn.isNotEmpty()) addView(Button(context).apply { text = btn; isAllCaps = false; setOnClickListener { a() } })
+              void minimize() {
+                if (minimized) return;
+                minimized = true; root.setVisibility(View.GONE);
+                FrameLayout wrap = new FrameLayout(FloatService.this);
+                GradientDrawable bg = new GradientDrawable();
+                bg.setShape(GradientDrawable.OVAL); bg.setColor(0xF0111625); bg.setStroke(dp(2), 0xFF06B6D4);
+                wrap.setBackground(bg); wrap.setElevation(dp(10));
+                ImageView iv = new ImageView(FloatService.this); iv.setImageDrawable(iconDrawable);
+                wrap.addView(iv, new FrameLayout.LayoutParams(dp(34), dp(34), Gravity.CENTER));
+                miniLp = params(dp(56), dp(56), WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
+                miniLp.x = Math.max(dp(8), Math.min(getResources().getDisplayMetrics().widthPixels - dp(64), lp.x));
+                miniLp.y = Math.max(dp(32), lp.y);
+                drag(wrap, wrap, miniLp, this::restore, null);
+                miniIcon = wrap; wm.addView(miniIcon, miniLp);
               }
 
-              private fun refresh() {
-                  statusBox.removeAllViews()
-                  val pm = getSystemService(PowerManager::class.java)
-                  statusBox.addView(row("Display over other apps", Settings.canDrawOverlays(this), "Allow") {
-                      startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
-                  })
-                  statusBox.addView(row("Shizuku permission (touch input)", Sz.ready(), "Grant") { shizuku() })
-                  statusBox.addView(row("Unrestricted battery", pm.isIgnoringBatteryOptimizations(packageName), "Allow") {
-                      startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
-                  })
-                  statusBox.addView(row("ROM supports apps on virtual displays",
-                      packageManager.hasSystemFeature("android.software.activities_on_secondary_displays"), ""))
-                  startBtn.text = if (FloatService.running) "Stop floating dock" else "Start floating dock"
+              void restore() {
+                if (!minimized) return;
+                minimized = false;
+                if (miniIcon != null) { try { wm.removeView(miniIcon); } catch (Exception ignored) {} miniIcon = null; }
+                root.setVisibility(View.VISIBLE);
               }
 
-              private fun shizuku() {
-                  try {
-                      if (!Shizuku.pingBinder()) {
-                          toast("Start Shizuku muna (Wireless debugging)")
-                          packageManager.getLaunchIntentForPackage("moe.shizuku.privileged.api")?.let { startActivity(it) }
-                      } else Shizuku.requestPermission(1)
-                  } catch (e: Throwable) { toast("Shizuku: ${e.message}") }
+              public void surfaceCreated(SurfaceHolder h) {}
+              public void surfaceChanged(SurfaceHolder h, int fmt, int w, int height) {
+                sw = w; sh = height;
+                if (display == null) {
+                  DisplayManager dm = (DisplayManager) getSystemService(DISPLAY_SERVICE);
+                  display = dm.createVirtualDisplay("prism", w, height, dpi, h.getSurface(), 1 | 8 | 256);
+                  shell("am start --display " + display.getDisplay().getDisplayId() + " -f 0x18000000 -n '" + component + "'");
+                } else { display.setSurface(h.getSurface()); main.removeCallbacks(resize); main.postDelayed(resize, 150); }
+              }
+              public void surfaceDestroyed(SurfaceHolder h) { if (display != null) display.setSurface(null); }
+
+              void touch(MotionEvent e) {
+                if (display == null) return;
+                int n = e.getPointerCount();
+                MotionEvent.PointerProperties[] pp = new MotionEvent.PointerProperties[n];
+                MotionEvent.PointerCoords[] pc = new MotionEvent.PointerCoords[n];
+                for (int i = 0; i < n; i++) {
+                  pp[i] = new MotionEvent.PointerProperties(); e.getPointerProperties(i, pp[i]);
+                  pc[i] = new MotionEvent.PointerCoords(); e.getPointerCoords(i, pc[i]);
+                }
+                MotionEvent copy = MotionEvent.obtain(e.getDownTime(), e.getEventTime(), e.getAction(), n, pp, pc, 0, 0, 1, 1, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
+                try { MotionEvent.class.getMethod("setDisplayId", int.class).invoke(copy, display.getDisplay().getDisplayId()); inject.invoke(input, copy, 0); }
+                catch (Exception ex) { toast("Touch failed"); }
+                copy.recycle();
               }
 
-              private fun toggleService() {
-                  val i = Intent(this, FloatService::class.java)
-                  if (FloatService.running) stopService(i)
-                  else if (!Settings.canDrawOverlays(this)) toast("Allow muna ang Display over other apps")
-                  else startForegroundService(i)
-                  startBtn.postDelayed({ refresh() }, 400)
+              void destroy() {
+                if (miniIcon != null) { try { wm.removeView(miniIcon); } catch (Exception ignored) {} miniIcon = null; }
+                if (root.getParent() != null) { try { wm.removeView(root); } catch (Exception ignored) {} }
+                if (display != null) display.release();
+                display = null; wins.remove(this);
               }
+            }
 
-              inner class Ad : BaseAdapter() {
-                  override fun getCount() = shown.size
-                  override fun getItem(p: Int) = shown[p]
-                  override fun getItemId(p: Int) = p.toLong()
-                  override fun getView(p: Int, v: View?, g: ViewGroup?): View {
-                      val a = shown[p]
-                      val r = (v as? LinearLayout) ?: LinearLayout(this@MainActivity).apply {
-                          gravity = Gravity.CENTER_VERTICAL; setPadding(dp(16), dp(8), dp(16), dp(8))
-                          setBackgroundColor(Color.WHITE)
-                          addView(iconView(context, dp(44)), LinearLayout.LayoutParams(dp(44), dp(44)).apply { rightMargin = dp(14) })
-                          val textCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-                          textCol.addView(TextView(context).apply { textSize = 16f; setTextColor(Color.BLACK); maxLines = 1 })
-                          textCol.addView(TextView(context).apply { textSize = 11f; setTextColor(0xFF0A84FF.toInt()); typeface = Typeface.DEFAULT_BOLD })
-                          addView(textCol, LinearLayout.LayoutParams(0, -2, 1f))
-                          addView(CheckBox(context).apply { isClickable = false; isFocusable = false })
-                      }
-                      (r.getChildAt(0) as ImageView).setImageBitmap(Ic.get(this@MainActivity, a.pkg, dp(44)))
-                      val textCol = r.getChildAt(1) as LinearLayout
-                      (textCol.getChildAt(0) as TextView).text = a.label
-                      val badge = textCol.getChildAt(1) as TextView
-                      badge.text = if (a.isGame) "GAME • auto full screen & landscape" else ""
-                      badge.visibility = if (a.isGame) View.VISIBLE else View.GONE
-                      (r.getChildAt(2) as CheckBox).isChecked = a.pkg in sel
-                      r.setOnClickListener {
-                          if (!sel.add(a.pkg)) sel.remove(a.pkg)
-                          Store.setSel(this@MainActivity, sel)
-                          updCount()
-                          if (filterMode == 2) applyFilter() else notifyDataSetChanged()
-                      }
-                      return r
-                  }
-              }
+            @Override public void onDestroy() {
+              try { unregisterReceiver(edgeRx); } catch (Exception ignored) {}
+              close();
+              for (Win w : new ArrayList<>(wins)) w.destroy();
+              if (bubble != null) { try { wm.removeView(bubble); } catch (Exception ignored) {} bubble = null; }
+              super.onDestroy();
+            }
           }
           EOF
-
       - name: Build APK
-        working-directory: FloatDock
-        run: gradle assembleDebug --no-daemon --stacktrace
-
-      - uses: actions/upload-artifact@v4
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0"
+          export PATH="$ANDROID_HOME/build-tools/35.0.0:$PATH"
+          AJAR="$ANDROID_HOME/platforms/android-35/android.jar"
+          M=https://repo1.maven.org/maven2
+          mkdir -p libs obj dex
+          for n in api provider shared aidl; do
+            curl -fsSL $M/dev/rikka/shizuku/$n/13.1.5/$n-13.1.5.aar -o t.aar
+            unzip -p t.aar classes.jar > libs/$n.jar
+          done
+          curl -fsSL $M/org/lsposed/hiddenapibypass/hiddenapibypass/4.3/hiddenapibypass-4.3.aar -o t.aar
+          unzip -p t.aar classes.jar > libs/bypass.jar
+          curl -fsSL https://dl.google.com/dl/android/maven2/androidx/annotation/annotation/1.3.0/annotation-1.3.0.jar -o ann.jar
+          aapt2 compile --dir res -o res.zip
+          aapt2 link -I "$AJAR" --manifest AndroidManifest.xml --min-sdk-version 30 --target-sdk-version 34 \
+            --version-code "$GITHUB_RUN_NUMBER" --version-name "3.$GITHUB_RUN_NUMBER" --java gen -o base.apk res.zip
+          javac -source 11 -target 11 -encoding UTF-8 -cp "$AJAR:ann.jar:$(echo libs/*.jar | tr ' ' ':')" -d obj src/app/prism/*.java gen/app/prism/R.java
+          d8 --min-api 30 --lib "$AJAR" --classpath ann.jar --output dex $(find obj -name '*.class') libs/*.jar
+          (cd dex && zip -q ../base.apk classes*.dex)
+          zipalign -f 4 base.apk aligned.apk
+          keytool -genkeypair -keystore ks.jks -alias prism -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass prism123 -keypass prism123 -dname "CN=Prism"
+          apksigner sign --ks ks.jks --ks-pass pass:prism123 --out Prism.apk aligned.apk
+      - uses: actions/upload-artifact@v6
         with:
-          name: FloatDock-APK
-          path: FloatDock/app/build/outputs/apk/debug/*.apk
+          name: Prism
+          path: Prism.apk
