@@ -62,8 +62,8 @@ jobs:
               applicationId 'com.sttar.floatdock'
               minSdk 26
               targetSdk 33
-              versionCode 2
-              versionName '2.0'
+              versionCode 3
+              versionName '3.0'
             }
             buildFeatures { aidl true }
             compileOptions {
@@ -105,6 +105,7 @@ jobs:
               android:label="FloatDock"
               android:icon="@mipmap/ic_launcher"
               android:allowBackup="false"
+              android:hardwareAccelerated="true"
               android:theme="@android:style/Theme.Material.Light.NoActionBar">
               <activity android:name=".MainActivity" android:exported="true" android:windowSoftInputMode="adjustPan">
                 <intent-filter>
@@ -143,6 +144,9 @@ jobs:
           echo "$VH<path $ST android:pathData=\"M6,6L18,18M18,6L6,18\"/></vector>" > $R/drawable/ic_close.xml
           echo "$VH<path $ST android:pathData=\"M6,12L18,12\"/></vector>" > $R/drawable/ic_minus.xml
           echo "$VH<path $ST android:pathData=\"M20,10L10,20M20,16L16,20\"/></vector>" > $R/drawable/ic_resize.xml
+          echo "$VH<path $ST android:pathData=\"M4,9V4H9M20,9V4H15M4,15V20H9M20,15V20H15\"/></vector>" > $R/drawable/ic_fullscreen.xml
+          echo "$VH<path $ST android:pathData=\"M9,4V9H4M15,4V9H20M9,20V15H4M15,20V15H20\"/></vector>" > $R/drawable/ic_exit_fs.xml
+          echo "$VH<path $ST android:pathData=\"M19,8A7,7 0 1 0 19,16M19,4V8H15\"/></vector>" > $R/drawable/ic_rotate.xml
 
           cat > $R/mipmap-anydpi-v26/ic_launcher.xml <<'EOF'
           <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
@@ -156,25 +160,68 @@ jobs:
 
           import android.os.SystemClock
           import android.view.*
+          import java.lang.reflect.Method
 
           // Runs in the Shizuku shell process (uid 2000)
           class ShellService() : IShell.Stub() {
-              private val imc by lazy { Class.forName("android.hardware.input.InputManager") }
-              private val im by lazy { imc.getMethod("getInstance").invoke(null) }
-              private val inj by lazy { imc.getMethod("injectInputEvent", InputEvent::class.java, Integer.TYPE) }
-              private val sd by lazy { InputEvent::class.java.getMethod("setDisplayId", Integer.TYPE) }
+              private val inputTarget: Pair<Any?, Method?> by lazy {
+                  val candidates = listOf(
+                      "android.hardware.input.InputManagerGlobal",
+                      "android.hardware.input.InputManager"
+                  )
+                  for (name in candidates) {
+                      try {
+                          val cls = Class.forName(name)
+                          val mgr = cls.getMethod("getInstance").invoke(null)
+                          val m = cls.getMethod("injectInputEvent", InputEvent::class.java, Integer.TYPE)
+                          if (mgr != null) return@lazy Pair(mgr, m)
+                      } catch (_: Throwable) {}
+                  }
+                  Pair(null, null)
+              }
 
-              private fun send(e: InputEvent, d: Int) { try { sd.invoke(e, d); inj.invoke(im, e, 0) } catch (t: Throwable) {} }
+              private val sd: Method? by lazy {
+                  try { InputEvent::class.java.getMethod("setDisplayId", Integer.TYPE) } catch (_: Throwable) { null }
+              }
+
+              private fun send(e: InputEvent, d: Int) {
+                  try {
+                      val (mgr, inj) = inputTarget
+                      if (mgr == null || inj == null) return
+                      sd?.invoke(e, d)
+                      inj.invoke(mgr, e, 0)
+                  } catch (_: Throwable) {}
+              }
 
               override fun destroy() { System.exit(0) }
-              override fun touch(e: MotionEvent, d: Int) = send(e, d)
+
+              override fun touch(e: MotionEvent, d: Int) {
+                  try {
+                      e.source = InputDevice.SOURCE_TOUCHSCREEN
+                      send(e, d)
+                  } finally {
+                      try { e.recycle() } catch (_: Throwable) {}
+                  }
+              }
+
               override fun key(code: Int, d: Int) {
                   val t = SystemClock.uptimeMillis()
-                  for (a in intArrayOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP))
-                      send(KeyEvent(t, t, a, code, 0, 0, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD), d)
+                  for (a in intArrayOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
+                      send(
+                          KeyEvent(
+                              t, t, a, code, 0, 0,
+                              KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0,
+                              InputDevice.SOURCE_KEYBOARD
+                          ),
+                          d
+                      )
+                  }
               }
+
               override fun exec(cmd: String) {
-                  Thread { try { Runtime.getRuntime().exec(arrayOf("sh", "-c", cmd)).waitFor() } catch (t: Throwable) {} }.start()
+                  Thread {
+                      try { Runtime.getRuntime().exec(arrayOf("sh", "-c", cmd)).waitFor() } catch (_: Throwable) {}
+                  }.start()
               }
           }
           EOF
@@ -183,6 +230,7 @@ jobs:
           package com.sttar.floatdock
 
           import android.content.Context
+          import android.content.pm.ApplicationInfo
           import android.content.pm.PackageManager
           import android.graphics.*
           import android.graphics.drawable.AdaptiveIconDrawable
@@ -200,14 +248,28 @@ jobs:
           }
 
           object Sz {
-              fun ready() = try { Shizuku.pingBinder() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED } catch (e: Throwable) { false }
+              fun ready() = try {
+                  Shizuku.pingBinder() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+              } catch (_: Throwable) { false }
+          }
+
+          object GameUtil {
+              @Suppress("DEPRECATION")
+              fun isGame(c: Context, pkg: String): Boolean {
+                  return try {
+                      val ai = c.packageManager.getApplicationInfo(pkg, 0)
+                      ai.category == ApplicationInfo.CATEGORY_GAME || (ai.flags and ApplicationInfo.FLAG_IS_GAME) != 0
+                  } catch (_: Exception) {
+                      false
+                  }
+              }
           }
 
           // Real app icons, iPhone-style (full-bleed adaptive layers, rounded square)
           object Ic {
               private val cache = ConcurrentHashMap<String, Bitmap>()
               fun get(c: Context, pkg: String, s: Int): Bitmap = cache.getOrPut("$pkg|$s") {
-                  val d = try { c.packageManager.getApplicationIcon(pkg) } catch (e: Exception) { c.packageManager.defaultActivityIcon }
+                  val d = try { c.packageManager.getApplicationIcon(pkg) } catch (_: Exception) { c.packageManager.defaultActivityIcon }
                   val b = Bitmap.createBitmap(s, s, Bitmap.Config.ARGB_8888)
                   val cv = Canvas(b)
                   if (d is AdaptiveIconDrawable) {
@@ -234,6 +296,7 @@ jobs:
           import android.animation.ValueAnimator
           import android.app.*
           import android.content.*
+          import android.content.pm.ActivityInfo
           import android.graphics.*
           import android.graphics.drawable.GradientDrawable
           import android.graphics.drawable.Icon
@@ -259,13 +322,28 @@ jobs:
           class FloatService : Service() {
               companion object { @Volatile var running = false; const val MAX = 3 }
 
-              private class Win(val pkg: String) {
+              private class Win(val pkg: String, val isGame: Boolean) {
                   var vd: VirtualDisplay? = null
                   var surface: Surface? = null
-                  var root: View? = null
+                  var root: FrameLayout? = null
+                  var body: LinearLayout? = null
+                  var bar: LinearLayout? = null
+                  var fsPill: LinearLayout? = null
+                  var fsBtn: ImageView? = null
+                  var grip: ImageView? = null
+                  var tv: TextureView? = null
                   var lp: WindowManager.LayoutParams? = null
                   var display = -1
                   var hidden = false
+                  var fullscreen = false
+                  var landscape = false
+                  var vdW = 0
+                  var vdH = 0
+                  var dpi = 0
+                  var savedX = 0
+                  var savedY = 0
+                  var savedW = 0
+                  var savedH = 0
                   var ow = 0
                   var oh = 0
                   var resizeRun: Runnable? = null
@@ -278,27 +356,48 @@ jobs:
               private var panel: View? = null
               private var wl: PowerManager.WakeLock? = null
               private val bp = WindowManager.LayoutParams()
-              private val scrW get() = resources.displayMetrics.widthPixels
               private val ovType = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-              private val winFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
+              private val baseFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                  WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                  WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                  WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
 
               // ---- Shizuku shell service (touch injection + commands)
               private var shell: IShell? = null
               private val conn = object : ServiceConnection {
                   override fun onServiceConnected(n: ComponentName, b: IBinder) {
                       shell = IShell.Stub.asInterface(b)
-                      shell?.exec("settings put global force_resizable_activities 1")
+                      shell?.exec("settings put global force_resizable_activities 1; settings put global enable_freeform_support 1")
                   }
                   override fun onServiceDisconnected(n: ComponentName) { shell = null }
               }
               private val args by lazy {
                   Shizuku.UserServiceArgs(ComponentName(packageName, ShellService::class.java.name))
-                      .daemon(false).processNameSuffix("shell").debuggable(false).version(1)
+                      .daemon(false).processNameSuffix("shell").debuggable(false).version(2)
               }
               private val binderL = Shizuku.OnBinderReceivedListener { bindShell() }
-              private fun bindShell() { if (shell == null && Sz.ready()) try { Shizuku.bindUserService(args, conn) } catch (e: Throwable) {} }
+              private fun bindShell() {
+                  if (shell == null && Sz.ready()) try { Shizuku.bindUserService(args, conn) } catch (_: Throwable) {}
+              }
 
               private fun toast(t: String) = Toast.makeText(this, t, Toast.LENGTH_LONG).show()
+
+              private fun realScreen(): Point {
+                  val pt = Point()
+                  if (Build.VERSION.SDK_INT >= 30) {
+                      val b = wm.maximumWindowMetrics.bounds
+                      pt.set(b.width(), b.height())
+                  } else {
+                      @Suppress("DEPRECATION")
+                      wm.defaultDisplay.getRealSize(pt)
+                  }
+                  return pt
+              }
+
+              private fun screenPortraitBounds(): Pair<Int, Int> {
+                  val pt = realScreen()
+                  return Pair(min(pt.x, pt.y), max(pt.x, pt.y))
+              }
 
               override fun onBind(i: Intent?): IBinder? = null
 
@@ -314,17 +413,17 @@ jobs:
                   startForeground(1, notif())
                   if (Store.p(this).getBoolean("wake", true))
                       wl = (getSystemService(POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "fd:keep").also { it.acquire() }
-                  try { Shizuku.addBinderReceivedListenerSticky(binderL) } catch (e: Throwable) {}
+                  try { Shizuku.addBinderReceivedListenerSticky(binderL) } catch (_: Throwable) {}
                   bindShell()
-                  try { addBubble() } catch (e: Exception) { stopSelf() }
+                  try { addBubble() } catch (_: Exception) { stopSelf() }
               }
 
               override fun onDestroy() {
                   running = false
                   hidePanel()
                   wins.values.toList().forEach { closeWin(it) }
-                  try { wm.removeView(bv) } catch (e: Exception) {}
-                  try { Shizuku.removeBinderReceivedListener(binderL); Shizuku.unbindUserService(args, conn, true) } catch (e: Throwable) {}
+                  try { wm.removeView(bv) } catch (_: Exception) {}
+                  try { Shizuku.removeBinderReceivedListener(binderL); Shizuku.unbindUserService(args, conn, true) } catch (_: Throwable) {}
                   wl?.let { if (it.isHeld) it.release() }
                   super.onDestroy()
               }
@@ -337,7 +436,7 @@ jobs:
                   return Notification.Builder(this, "fd")
                       .setSmallIcon(R.drawable.ic_dock)
                       .setContentTitle("FloatDock is running")
-                      .setContentText("Tap the bubble to open your apps")
+                      .setContentText("Tap the bubble to open your apps & games")
                       .setContentIntent(open).setOngoing(true)
                       .addAction(Notification.Action.Builder(Icon.createWithResource(this, R.drawable.ic_dock), "Stop", stop).build())
                       .build()
@@ -345,11 +444,11 @@ jobs:
 
               // ---- Bubble
               private fun addBubble() {
-                  val s = dp(54)
+                  val s = dp(52)
                   val v = ImageView(this).apply {
                       setImageResource(R.drawable.ic_dock)
-                      setPadding(dp(13), dp(13), dp(13), dp(13))
-                      background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(0xE61C1C1E.toInt()); setStroke(dp(1), 0x33FFFFFF) }
+                      setPadding(dp(12), dp(12), dp(12), dp(12))
+                      background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(0xE61C1C1E.toInt()); setStroke(dp(1), 0x44FFFFFF) }
                       elevation = dp(6).toFloat()
                   }
                   bp.apply {
@@ -367,7 +466,7 @@ jobs:
                           MotionEvent.ACTION_MOVE -> {
                               val mx = e.rawX - dx; val my = e.rawY - dy
                               if (abs(mx) > 12 || abs(my) > 12) moved = true
-                              if (moved) { bp.x = (sx + mx).toInt(); bp.y = (sy + my).toInt(); try { wm.updateViewLayout(v, bp) } catch (x: Exception) {} }
+                              if (moved) { bp.x = (sx + mx).toInt(); bp.y = (sy + my).toInt(); try { wm.updateViewLayout(v, bp) } catch (_: Exception) {} }
                           }
                           MotionEvent.ACTION_UP -> if (moved) snap() else togglePanel()
                       }
@@ -379,14 +478,15 @@ jobs:
 
               private fun raiseBubble() {
                   val v = bv ?: return
-                  try { wm.removeView(v); wm.addView(v, bp) } catch (e: Exception) {}
+                  try { wm.removeView(v); wm.addView(v, bp) } catch (_: Exception) {}
               }
 
               private fun snap() {
-                  val to = if (bp.x + bp.width / 2 < scrW / 2) dp(4) else scrW - bp.width - dp(4)
+                  val sw = realScreen().x
+                  val to = if (bp.x + bp.width / 2 < sw / 2) dp(4) else sw - bp.width - dp(4)
                   ValueAnimator.ofInt(bp.x, to).apply {
                       duration = 180
-                      addUpdateListener { bp.x = it.animatedValue as Int; try { wm.updateViewLayout(bv, bp) } catch (e: Exception) {} }
+                      addUpdateListener { bp.x = it.animatedValue as Int; try { wm.updateViewLayout(bv, bp) } catch (_: Exception) {} }
                       start()
                   }
                   Store.p(this).edit().putInt("bx", to).putInt("by", bp.y).apply()
@@ -404,105 +504,346 @@ jobs:
                   createWin(pkg)
               }
 
-              private fun label(pkg: String) = try { packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString() } catch (e: Exception) { pkg }
+              private fun label(pkg: String) = try {
+                  packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
+              } catch (_: Exception) { pkg }
+
+              private fun calcDpi(fullscreen: Boolean): Int {
+                  val p = Store.p(this)
+                  val base = resources.displayMetrics.densityDpi
+                  return if (fullscreen || !p.getBoolean("compact", true)) base else (base * 0.85f).toInt()
+              }
+
+              private fun cloneScaledTouch(e: MotionEvent, tv: View, win: Win): MotionEvent {
+                  val count = e.pointerCount
+                  val props = arrayOfNulls<MotionEvent.PointerProperties>(count)
+                  val coords = arrayOfNulls<MotionEvent.PointerCoords>(count)
+                  val sx = if (tv.width > 0 && win.vdW > 0) win.vdW.toFloat() / tv.width else 1f
+                  val sy = if (tv.height > 0 && win.vdH > 0) win.vdH.toFloat() / tv.height else 1f
+                  for (i in 0 until count) {
+                      val pp = MotionEvent.PointerProperties()
+                      e.getPointerProperties(i, pp)
+                      props[i] = pp
+                      val pc = MotionEvent.PointerCoords()
+                      e.getPointerCoords(i, pc)
+                      pc.x *= sx
+                      pc.y *= sy
+                      coords[i] = pc
+                  }
+                  return MotionEvent.obtain(
+                      e.downTime,
+                      e.eventTime,
+                      e.action,
+                      count,
+                      props,
+                      coords,
+                      e.metaState,
+                      e.buttonState,
+                      e.xPrecision,
+                      e.yPrecision,
+                      e.deviceId,
+                      e.edgeFlags,
+                      InputDevice.SOURCE_TOUCHSCREEN,
+                      e.flags
+                  )
+              }
 
               private fun createWin(pkg: String) {
                   val p = Store.p(this)
-                  val dm = resources.displayMetrics
-                  val f = when (p.getInt("size", 1)) { 0 -> 0.58f; 2 -> 0.96f; else -> 0.78f }
-                  val tb = dp(36)
-                  val w = (dm.widthPixels * f).toInt() and -2
-                  val h = min(w * dm.heightPixels / dm.widthPixels, (dm.heightPixels * 0.88f).toInt() - tb) and -2
-                  val dpi = (dm.densityDpi * (if (p.getBoolean("compact", true)) 0.8f else 1f)).toInt()
-                  val win = Win(pkg)
-                  val lp = WindowManager.LayoutParams(w, h + tb, ovType, winFlags, PixelFormat.TRANSLUCENT).apply {
-                      gravity = Gravity.TOP or Gravity.START
-                      x = (dm.widthPixels - w) / 2 + wins.size * dp(24)
-                      y = dp(56) + wins.size * dp(30)
-                  }
-                  val root = LinearLayout(this).apply {
-                      orientation = LinearLayout.VERTICAL
-                      background = GradientDrawable().apply { cornerRadius = dp(16).toFloat(); setColor(Color.BLACK); setStroke(dp(1), 0x55FFFFFF) }
-                      outlineProvider = ViewOutlineProvider.BACKGROUND
-                      clipToOutline = true
+                  val isGame = GameUtil.isGame(this, pkg)
+                  val sizePref = p.getInt("size", 3) // default Full Screen
+                  val autoGame = p.getBoolean("game_auto", true)
+                  val startFull = sizePref == 3 || (isGame && autoGame)
+                  val startLand = isGame && autoGame
+
+                  val (portW, portH) = screenPortraitBounds()
+                  val f = when (sizePref) { 0 -> 0.62f; 1 -> 0.82f; 2 -> 0.96f; else -> 0.88f }
+                  val tb = dp(38)
+
+                  val floatW = (portW * f).toInt() and -2
+                  val floatH = min(floatW * portH / portW, (portH * 0.88f).toInt() - tb) and -2
+                  val floatX = (portW - floatW) / 2 + wins.size * dp(18)
+                  val floatY = dp(52) + wins.size * dp(24)
+
+                  val win = Win(pkg, isGame).apply {
+                      fullscreen = startFull
+                      landscape = startLand
+                      dpi = calcDpi(startFull)
+                      savedW = floatW
+                      savedH = floatH + tb
+                      savedX = floatX
+                      savedY = floatY
                   }
 
-                  // Title bar: icon, name, back / minimize / close. Drag to move.
-                  fun btn(res: Int, tint: Int, a: () -> Unit) = ImageView(this).apply {
-                      setImageResource(res); setColorFilter(tint); setPadding(dp(9), dp(9), dp(9), dp(9)); setOnClickListener { a() }
+                  val initW = if (startFull) (if (startLand) portH else portW) else (if (startLand) floatH else floatW)
+                  val initH = if (startFull) (if (startLand) portW else portH) else (if (startLand) floatW + tb else floatH + tb)
+                  val initX = if (startFull) 0 else floatX
+                  val initY = if (startFull) 0 else floatY
+
+                  val keepOn = if (p.getBoolean("game_keep_on", true) && (startFull || isGame))
+                      WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON else 0
+
+                  val lp = WindowManager.LayoutParams(initW, initH, ovType, baseFlags or keepOn, PixelFormat.TRANSLUCENT).apply {
+                      gravity = Gravity.TOP or Gravity.START
+                      x = initX
+                      y = initY
+                      if (startFull && startLand) {
+                          screenOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                      } else if (startFull) {
+                          screenOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                      }
                   }
-                  val bar = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setBackgroundColor(0xFF1C1C1E.toInt()); setPadding(dp(8), 0, dp(2), 0) }
+
+                  val root = FrameLayout(this).apply {
+                      background = GradientDrawable().apply {
+                          cornerRadius = if (startFull) 0f else dp(16).toFloat()
+                          setColor(Color.BLACK)
+                          if (!startFull) setStroke(dp(1), 0x55FFFFFF)
+                      }
+                      outlineProvider = ViewOutlineProvider.BACKGROUND
+                      clipToOutline = !startFull
+                  }
+
+                  val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+                  fun iconBtn(res: Int, tint: Int, sizeDp: Int = 36, a: () -> Unit) = ImageView(this).apply {
+                      setImageResource(res); setColorFilter(tint)
+                      val pad = dp(8)
+                      setPadding(pad, pad, pad, pad)
+                      setOnClickListener { a() }
+                      layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp))
+                  }
+
+                  // Floating title bar
+                  val bar = LinearLayout(this).apply {
+                      gravity = Gravity.CENTER_VERTICAL
+                      setBackgroundColor(0xFF1C1C1E.toInt())
+                      setPadding(dp(8), 0, dp(2), 0)
+                      visibility = if (startFull) View.GONE else View.VISIBLE
+                  }
                   bar.addView(appIcon(this, pkg, dp(22)), LinearLayout.LayoutParams(dp(22), dp(22)))
                   bar.addView(TextView(this).apply {
-                      text = label(pkg); setTextColor(Color.WHITE); textSize = 12f; maxLines = 1
+                      text = label(pkg) + if (isGame) "  • GAME" else ""
+                      setTextColor(Color.WHITE); textSize = 12f; maxLines = 1
                       ellipsize = TextUtils.TruncateAt.END; setPadding(dp(8), 0, dp(4), 0)
                   }, LinearLayout.LayoutParams(0, -2, 1f))
-                  bar.addView(btn(R.drawable.ic_back, Color.WHITE) { shell?.key(KeyEvent.KEYCODE_BACK, win.display) }, LinearLayout.LayoutParams(dp(36), dp(36)))
-                  bar.addView(btn(R.drawable.ic_minus, Color.WHITE) { hideWin(win) }, LinearLayout.LayoutParams(dp(36), dp(36)))
-                  bar.addView(btn(R.drawable.ic_close, 0xFFFF453A.toInt()) { closeWin(win) }, LinearLayout.LayoutParams(dp(36), dp(36)))
+                  bar.addView(iconBtn(R.drawable.ic_back, Color.WHITE) { shell?.key(KeyEvent.KEYCODE_BACK, win.display) })
+                  bar.addView(iconBtn(R.drawable.ic_rotate, Color.WHITE) { toggleRotate(win) })
+                  val fsBtn = iconBtn(R.drawable.ic_fullscreen, Color.WHITE) { toggleFullscreen(win) }
+                  bar.addView(fsBtn)
+                  bar.addView(iconBtn(R.drawable.ic_minus, Color.WHITE) { hideWin(win) })
+                  bar.addView(iconBtn(R.drawable.ic_close, 0xFFFF453A.toInt()) { closeWin(win) })
+
                   var ox = 0f; var oy = 0f; var sx = 0; var sy = 0
                   bar.setOnTouchListener { _, e ->
+                      if (win.fullscreen) return@setOnTouchListener false
                       when (e.action) {
                           MotionEvent.ACTION_DOWN -> { sx = lp.x; sy = lp.y; ox = e.rawX; oy = e.rawY }
-                          MotionEvent.ACTION_MOVE -> { lp.x = (sx + e.rawX - ox).toInt(); lp.y = (sy + e.rawY - oy).toInt(); try { wm.updateViewLayout(root, lp) } catch (x: Exception) {} }
-                      }
-                      true
-                  }
-
-                  // Content: TextureView is the output Surface of the VirtualDisplay
-                  val tv = TextureView(this)
-                  tv.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                      override fun onSurfaceTextureAvailable(st: SurfaceTexture, sw: Int, sh: Int) { startVd(win, st, sw, sh, dpi) }
-                      override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, sw: Int, sh: Int) {
-                          win.resizeRun?.let { hd.removeCallbacks(it) }
-                          val r = Runnable { st.setDefaultBufferSize(sw, sh); try { win.vd?.resize(sw, sh, dpi) } catch (x: Exception) {} }
-                          win.resizeRun = r
-                          hd.postDelayed(r, 180)
-                      }
-                      override fun onSurfaceTextureDestroyed(st: SurfaceTexture) = true
-                      override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
-                  }
-                  // Touch -> Shizuku shell process -> injected into the virtual display (1:1 coordinates)
-                  tv.setOnTouchListener { _, e ->
-                      if (win.display >= 0) try { shell?.touch(e, win.display) } catch (x: Exception) {}
-                      true
-                  }
-                  val grip = ImageView(this).apply { setImageResource(R.drawable.ic_resize); setColorFilter(0xAAFFFFFF.toInt()); setPadding(dp(6), dp(6), dp(6), dp(6)) }
-                  var rw = 0; var rh = 0; var px = 0f; var py = 0f
-                  grip.setOnTouchListener { _, e ->
-                      when (e.action) {
-                          MotionEvent.ACTION_DOWN -> { rw = lp.width; rh = lp.height; px = e.rawX; py = e.rawY }
                           MotionEvent.ACTION_MOVE -> {
-                              lp.width = max(dp(220), rw + (e.rawX - px).toInt()); lp.height = max(dp(300), rh + (e.rawY - py).toInt())
-                              try { wm.updateViewLayout(root, lp) } catch (x: Exception) {}
+                              lp.x = (sx + e.rawX - ox).toInt()
+                              lp.y = (sy + e.rawY - oy).toInt()
+                              try { wm.updateViewLayout(root, lp) } catch (_: Exception) {}
                           }
                       }
                       true
                   }
+
+                  // Compact floating control pill for Full Screen mode (keeps 100% of screen playable)
+                  val fsPill = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      setPadding(dp(6), dp(2), dp(6), dp(2))
+                      background = GradientDrawable().apply {
+                          cornerRadius = dp(20).toFloat()
+                          setColor(0x991C1C1E.toInt())
+                          setStroke(dp(1), 0x44FFFFFF)
+                      }
+                      visibility = if (startFull) View.VISIBLE else View.GONE
+                      alpha = 0.85f
+                  }
+                  fsPill.addView(iconBtn(R.drawable.ic_back, Color.WHITE, 32) { shell?.key(KeyEvent.KEYCODE_BACK, win.display) })
+                  fsPill.addView(iconBtn(R.drawable.ic_rotate, Color.WHITE, 32) { toggleRotate(win) })
+                  fsPill.addView(iconBtn(R.drawable.ic_exit_fs, Color.WHITE, 32) { toggleFullscreen(win) })
+                  fsPill.addView(iconBtn(R.drawable.ic_minus, Color.WHITE, 32) { hideWin(win) })
+                  fsPill.addView(iconBtn(R.drawable.ic_close, 0xFFFF453A.toInt(), 32) { closeWin(win) })
+
+                  // Content: TextureView is the output Surface of the VirtualDisplay
+                  val tv = TextureView(this)
+                  tv.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                      override fun onSurfaceTextureAvailable(st: SurfaceTexture, sw: Int, sh: Int) {
+                          startVd(win, st, sw, sh, win.dpi)
+                      }
+                      override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, sw: Int, sh: Int) {
+                          win.resizeRun?.let { hd.removeCallbacks(it) }
+                          val r = Runnable {
+                              val nw = sw and -2
+                              val nh = sh and -2
+                              if (nw > 0 && nh > 0) {
+                                  win.vdW = nw
+                                  win.vdH = nh
+                                  st.setDefaultBufferSize(nw, nh)
+                                  try { win.vd?.resize(nw, nh, win.dpi) } catch (_: Exception) {}
+                              }
+                          }
+                          win.resizeRun = r
+                          hd.postDelayed(r, 120)
+                      }
+                      override fun onSurfaceTextureDestroyed(st: SurfaceTexture) = true
+                      override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+                  }
+
+                  // Touch -> safe cloned & scaled MotionEvent (supports multi-touch & games) -> Shizuku shell
+                  tv.setOnTouchListener { view, e ->
+                      val s = shell
+                      if (win.display >= 0 && s != null) {
+                          val copy = cloneScaledTouch(e, view, win)
+                          try {
+                              s.touch(copy, win.display)
+                          } catch (_: Exception) {
+                          } finally {
+                              try { copy.recycle() } catch (_: Throwable) {}
+                          }
+                      }
+                      true
+                  }
+
+                  val grip = ImageView(this).apply {
+                      setImageResource(R.drawable.ic_resize)
+                      setColorFilter(0xAAFFFFFF.toInt())
+                      setPadding(dp(6), dp(6), dp(6), dp(6))
+                      visibility = if (startFull) View.GONE else View.VISIBLE
+                  }
+                  var rw = 0; var rh = 0; var px = 0f; var py = 0f
+                  grip.setOnTouchListener { _, e ->
+                      if (win.fullscreen) return@setOnTouchListener false
+                      when (e.action) {
+                          MotionEvent.ACTION_DOWN -> { rw = lp.width; rh = lp.height; px = e.rawX; py = e.rawY }
+                          MotionEvent.ACTION_MOVE -> {
+                              lp.width = max(dp(220), rw + (e.rawX - px).toInt())
+                              lp.height = max(dp(260), rh + (e.rawY - py).toInt())
+                              try { wm.updateViewLayout(root, lp) } catch (_: Exception) {}
+                          }
+                      }
+                      true
+                  }
+
                   val content = FrameLayout(this)
                   content.addView(tv, FrameLayout.LayoutParams(-1, -1))
                   content.addView(grip, FrameLayout.LayoutParams(dp(30), dp(30), Gravity.BOTTOM or Gravity.END))
-                  root.addView(bar, LinearLayout.LayoutParams(-1, tb))
-                  root.addView(content, LinearLayout.LayoutParams(-1, 0, 1f))
+                  body.addView(bar, LinearLayout.LayoutParams(-1, tb))
+                  body.addView(content, LinearLayout.LayoutParams(-1, 0, 1f))
 
-                  win.root = root; win.lp = lp
+                  root.addView(body, FrameLayout.LayoutParams(-1, -1))
+                  val pillLp = FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
+                      topMargin = dp(8)
+                  }
+                  root.addView(fsPill, pillLp)
+
+                  win.root = root
+                  win.body = body
+                  win.bar = bar
+                  win.fsPill = fsPill
+                  win.fsBtn = fsBtn
+                  win.grip = grip
+                  win.tv = tv
+                  win.lp = lp
                   wins[pkg] = win
-                  try { wm.addView(root, lp) } catch (e: Exception) { wins.remove(pkg); toast("Overlay error: ${e.message}"); return }
+
+                  try {
+                      wm.addView(root, lp)
+                  } catch (e: Exception) {
+                      wins.remove(pkg)
+                      toast("Overlay error: ${e.message}")
+                      return
+                  }
                   hd.postDelayed({ raiseBubble() }, 250)
               }
 
+              private fun applyWinGeometry(win: Win) {
+                  val lp = win.lp ?: return
+                  val root = win.root ?: return
+                  val p = Store.p(this)
+                  val (portW, portH) = screenPortraitBounds()
+                  win.dpi = calcDpi(win.fullscreen)
+
+                  if (win.fullscreen) {
+                      lp.x = 0
+                      lp.y = 0
+                      lp.width = if (win.landscape) portH else portW
+                      lp.height = if (win.landscape) portW else portH
+                      lp.screenOrientation = if (win.landscape)
+                          ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                      else
+                          ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                      if (p.getBoolean("game_keep_on", true)) lp.flags = lp.flags or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                  } else {
+                      lp.x = win.savedX
+                      lp.y = win.savedY
+                      lp.width = win.savedW
+                      lp.height = win.savedH
+                      lp.screenOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                      if (!win.isGame) lp.flags = lp.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON.inv()
+                  }
+
+                  root.background = GradientDrawable().apply {
+                      cornerRadius = if (win.fullscreen) 0f else dp(16).toFloat()
+                      setColor(Color.BLACK)
+                      if (!win.fullscreen) setStroke(dp(1), 0x55FFFFFF)
+                  }
+                  root.clipToOutline = !win.fullscreen
+                  win.bar?.visibility = if (win.fullscreen) View.GONE else View.VISIBLE
+                  win.grip?.visibility = if (win.fullscreen) View.GONE else View.VISIBLE
+                  win.fsPill?.visibility = if (win.fullscreen) View.VISIBLE else View.GONE
+
+                  try { wm.updateViewLayout(root, lp) } catch (_: Exception) {}
+                  raiseBubble()
+              }
+
+              private fun toggleFullscreen(win: Win) {
+                  val lp = win.lp ?: return
+                  if (!win.fullscreen) {
+                      win.savedX = lp.x
+                      win.savedY = lp.y
+                      win.savedW = lp.width
+                      win.savedH = lp.height
+                      win.fullscreen = true
+                  } else {
+                      win.fullscreen = false
+                  }
+                  applyWinGeometry(win)
+              }
+
+              private fun toggleRotate(win: Win) {
+                  val lp = win.lp ?: return
+                  win.landscape = !win.landscape
+                  if (!win.fullscreen) {
+                      val oldW = lp.width
+                      val oldH = lp.height
+                      win.savedW = oldH
+                      win.savedH = oldW
+                  }
+                  applyWinGeometry(win)
+              }
+
               private fun startVd(win: Win, st: SurfaceTexture, w: Int, h: Int, dpi: Int) {
-                  st.setDefaultBufferSize(w, h)
+                  val nw = w and -2
+                  val nh = h and -2
+                  win.vdW = nw
+                  win.vdH = nh
+                  st.setDefaultBufferSize(nw, nh)
                   val sf = Surface(st)
                   win.surface = sf
                   // PUBLIC | OWN_CONTENT_ONLY | SUPPORTS_TOUCH | ROTATES_WITH_CONTENT | DESTROY_CONTENT_ON_REMOVAL
-                  val flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or (1 shl 6) or (1 shl 7) or (1 shl 8)
+                  val flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
+                      DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
+                      (1 shl 6) or (1 shl 7) or (1 shl 8)
                   try {
-                      val vd = getSystemService(DisplayManager::class.java).createVirtualDisplay("fd-${win.pkg}", w, h, dpi, sf, flags)
+                      val vd = getSystemService(DisplayManager::class.java)
+                          .createVirtualDisplay("fd-${win.pkg}", nw, nh, dpi, sf, flags)
                           ?: throw IllegalStateException("null display")
                       win.vd = vd
                       win.display = vd.display.displayId
-                      hd.postDelayed({ launchOn(win) }, 400)
+                      hd.postDelayed({ launchOn(win) }, 350)
                   } catch (e: Exception) {
                       toast("VirtualDisplay failed: ${e.message}")
                       closeWin(win)
@@ -528,9 +869,10 @@ jobs:
                   val l = w.lp ?: return
                   w.ow = l.width; w.oh = l.height
                   l.width = 1; l.height = 1
+                  l.screenOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                   l.flags = l.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
                   w.root?.visibility = View.GONE
-                  try { wm.updateViewLayout(w.root, l) } catch (e: Exception) {}
+                  try { wm.updateViewLayout(w.root, l) } catch (_: Exception) {}
                   w.hidden = true
               }
 
@@ -538,8 +880,13 @@ jobs:
                   val l = w.lp ?: return
                   l.width = w.ow; l.height = w.oh
                   l.flags = l.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+                  if (w.fullscreen && w.landscape) {
+                      l.screenOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                  } else if (w.fullscreen) {
+                      l.screenOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                  }
                   w.root?.visibility = View.VISIBLE
-                  try { wm.updateViewLayout(w.root, l) } catch (e: Exception) {}
+                  try { wm.updateViewLayout(w.root, l) } catch (_: Exception) {}
                   w.hidden = false
                   raiseBubble()
               }
@@ -547,16 +894,16 @@ jobs:
               private fun closeWin(w: Win) {
                   wins.remove(w.pkg)
                   w.resizeRun?.let { hd.removeCallbacks(it) }
-                  try { w.vd?.release() } catch (e: Exception) {}
-                  w.root?.let { try { wm.removeView(it) } catch (e: Exception) {} }
-                  try { w.surface?.release() } catch (e: Exception) {}
+                  try { w.vd?.release() } catch (_: Exception) {}
+                  w.root?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+                  try { w.surface?.release() } catch (_: Exception) {}
               }
 
-              // ---- iPhone-style app grid panel
+              // ---- iPhone-style app & game grid panel
               private fun togglePanel() { if (panel == null) showPanel() else hidePanel() }
 
               private fun hidePanel() {
-                  panel?.let { try { wm.removeView(it) } catch (e: Exception) {} }
+                  panel?.let { try { wm.removeView(it) } catch (_: Exception) {} }
                   panel = null
               }
 
@@ -569,6 +916,7 @@ jobs:
 
               private fun showPanel() {
                   val apps = Store.sel(this).filter { packageManager.getLaunchIntentForPackage(it) != null }
+                  val sw = realScreen().x
                   val root = FrameLayout(this).apply { setBackgroundColor(0x66000000); setOnClickListener { hidePanel() } }
                   val card = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
@@ -577,21 +925,32 @@ jobs:
                       isClickable = true
                   }
                   card.addView(TextView(this).apply {
-                      text = "Apps"; setTextColor(Color.WHITE); textSize = 18f; typeface = Typeface.DEFAULT_BOLD
+                      text = "Apps & Games"; setTextColor(Color.WHITE); textSize = 18f; typeface = Typeface.DEFAULT_BOLD
                       setPadding(dp(6), 0, 0, dp(10))
                   })
                   if (apps.isEmpty()) {
-                      card.addView(TextView(this).apply { text = "Walang napiling apps. Buksan ang FloatDock at pumili."; setTextColor(0xFFCCCCCC.toInt()); setPadding(dp(6), dp(6), dp(6), dp(6)) })
+                      card.addView(TextView(this).apply {
+                          text = "Walang napiling apps o games. Buksan ang FloatDock at pumili."
+                          setTextColor(0xFFCCCCCC.toInt()); setPadding(dp(6), dp(6), dp(6), dp(6))
+                      })
                   } else {
                       val grid = GridLayout(this).apply { columnCount = 4 }
                       for (pkg in apps) {
+                          val isGame = GameUtil.isGame(this, pkg)
                           val cell = LinearLayout(this).apply {
                               orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
                               setPadding(dp(4), dp(6), dp(4), dp(6))
                               addView(appIcon(context, pkg, dp(56)), LinearLayout.LayoutParams(dp(56), dp(56)))
                               addView(TextView(context).apply {
-                                  text = label(pkg); textSize = 11f; maxLines = 1
-                                  setTextColor(if (wins.containsKey(pkg)) 0xFF30D158.toInt() else Color.WHITE)
+                                  text = label(pkg)
+                                  textSize = 11f; maxLines = 1
+                                  setTextColor(
+                                      when {
+                                          wins.containsKey(pkg) -> 0xFF30D158.toInt()
+                                          isGame -> 0xFF64D2FF.toInt()
+                                          else -> Color.WHITE
+                                      }
+                                  )
                                   ellipsize = TextUtils.TruncateAt.END; gravity = Gravity.CENTER; setPadding(0, dp(4), 0, 0)
                               }, LinearLayout.LayoutParams(dp(64), LinearLayout.LayoutParams.WRAP_CONTENT))
                               setOnClickListener { hidePanel(); openApp(pkg) }
@@ -605,14 +964,14 @@ jobs:
                   bar.addView(chip("Close all") { wins.values.toList().forEach { closeWin(it) }; hidePanel() })
                   bar.addView(chip("Stop") { stopSelf() }, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(8) })
                   card.addView(bar)
-                  root.addView(card, FrameLayout.LayoutParams(min(scrW - dp(24), dp(330)), -2, Gravity.CENTER))
+                  root.addView(card, FrameLayout.LayoutParams(min(sw - dp(24), dp(330)), -2, Gravity.CENTER))
                   card.apply { alpha = 0f; scaleX = 0.9f; scaleY = 0.9f; animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(160).start() }
 
                   val lp = WindowManager.LayoutParams(-1, -1, ovType,
                       WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_BLUR_BEHIND,
                       PixelFormat.TRANSLUCENT)
                   lp.blurBehindRadius = 40
-                  try { wm.addView(root, lp); panel = root } catch (e: Exception) {}
+                  try { wm.addView(root, lp); panel = root } catch (_: Exception) {}
               }
           }
           EOF
@@ -637,26 +996,30 @@ jobs:
           import android.widget.*
           import rikka.shizuku.Shizuku
 
-          class AppItem(val label: String, val pkg: String)
+          class AppItem(val label: String, val pkg: String, val isGame: Boolean)
 
           class MainActivity : Activity() {
               private var all = listOf<AppItem>()
               private var shown = listOf<AppItem>()
               private val sel = LinkedHashSet<String>()
+              private var filterMode = 0 // 0 = All, 1 = Games, 2 = Selected
+              private var searchQuery = ""
               private lateinit var adapter: BaseAdapter
               private lateinit var statusBox: LinearLayout
               private lateinit var count: TextView
               private lateinit var startBtn: Button
+              private val filterTabs = mutableListOf<TextView>()
               private val permL = Shizuku.OnRequestPermissionResultListener { _, _ -> runOnUiThread { refresh() } }
               private val binderL = Shizuku.OnBinderReceivedListener { runOnUiThread { refresh() } }
 
               override fun onCreate(b: Bundle?) {
                   super.onCreate(b)
                   window.statusBarColor = 0xFFF2F2F7.toInt()
+                  @Suppress("DEPRECATION")
                   window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
                   sel.addAll(Store.sel(this))
                   if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 7)
-                  try { Shizuku.addRequestPermissionResultListener(permL); Shizuku.addBinderReceivedListener(binderL) } catch (e: Throwable) {}
+                  try { Shizuku.addRequestPermissionResultListener(permL); Shizuku.addBinderReceivedListener(binderL) } catch (_: Throwable) {}
 
                   val lv = ListView(this)
                   lv.divider = ColorDrawable(0xFFE5E5EA.toInt()); lv.dividerHeight = 1
@@ -671,17 +1034,22 @@ jobs:
                   Thread {
                       val pm = packageManager
                       val l = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
-                          .map { AppItem(it.loadLabel(pm).toString(), it.activityInfo.packageName) }
-                          .filter { it.pkg != packageName }.distinctBy { it.pkg }.sortedBy { it.label.lowercase() }
+                          .map {
+                              val pkg = it.activityInfo.packageName
+                              AppItem(it.loadLabel(pm).toString(), pkg, GameUtil.isGame(this, pkg))
+                          }
+                          .filter { it.pkg != packageName }
+                          .distinctBy { it.pkg }
+                          .sortedBy { it.label.lowercase() }
                       l.forEach { Ic.get(this, it.pkg, dp(44)) }
-                      runOnUiThread { all = l; shown = l; adapter.notifyDataSetChanged() }
+                      runOnUiThread { all = l; applyFilter() }
                   }.start()
               }
 
               override fun onResume() { super.onResume(); refresh() }
 
               override fun onDestroy() {
-                  try { Shizuku.removeRequestPermissionResultListener(permL); Shizuku.removeBinderReceivedListener(binderL) } catch (e: Throwable) {}
+                  try { Shizuku.removeRequestPermissionResultListener(permL); Shizuku.removeBinderReceivedListener(binderL) } catch (_: Throwable) {}
                   super.onDestroy()
               }
 
@@ -698,23 +1066,51 @@ jobs:
                   setOnCheckedChangeListener { _, v -> Store.p(context).edit().putBoolean(k, v).apply() }
               }
 
+              private fun applyFilter() {
+                  shown = all.filter { item ->
+                      val passTab = when (filterMode) {
+                          1 -> item.isGame
+                          2 -> item.pkg in sel
+                          else -> true
+                      }
+                      val passSearch = searchQuery.isEmpty() || item.label.lowercase().contains(searchQuery)
+                      passTab && passSearch
+                  }
+                  adapter.notifyDataSetChanged()
+              }
+
+              private fun styleTabs() {
+                  filterTabs.forEachIndexed { i, tv ->
+                      val active = i == filterMode
+                      tv.setTextColor(if (active) Color.WHITE else 0xFF1C1C1E.toInt())
+                      tv.background = GradientDrawable().apply {
+                          cornerRadius = dp(18).toFloat()
+                          setColor(if (active) 0xFF0A84FF.toInt() else Color.WHITE)
+                      }
+                  }
+              }
+
               private fun header(): View {
                   val h = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(12), dp(16), dp(4)) }
                   h.addView(TextView(this).apply { text = "FloatDock"; textSize = 32f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.BLACK) })
-                  h.addView(TextView(this).apply { text = "Apps run in floating virtual screens"; textSize = 14f; setTextColor(0xFF6B6B70.toInt()); setPadding(0, 0, 0, dp(12)) })
+                  h.addView(TextView(this).apply { text = "Full screen & floating virtual screens for apps & games"; textSize = 14f; setTextColor(0xFF6B6B70.toInt()); setPadding(0, 0, 0, dp(12)) })
                   statusBox = card()
                   h.addView(statusBox)
                   startBtn = Button(this).apply { isAllCaps = false; textSize = 16f; setOnClickListener { toggleService() } }
                   h.addView(startBtn, LinearLayout.LayoutParams(-1, dp(52)).apply { topMargin = dp(12) })
 
                   val set = card()
-                  set.addView(sw("Compact density (more content per window)", "compact", true))
+                  set.addView(sw("Auto Full Screen & Landscape for games", "game_auto", true))
+                  set.addView(sw("Keep screen on while playing / full screen", "game_keep_on", true))
+                  set.addView(sw("Compact density in floating mode", "compact", true))
                   set.addView(sw("Keep CPU awake when screen is off", "wake", true))
                   set.addView(sw("Start on boot", "boot", false))
-                  set.addView(TextView(this).apply { text = "Window size"; textSize = 15f; setPadding(dp(16), dp(8), dp(16), 0) })
-                  val rg = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL; setPadding(dp(16), dp(4), dp(16), dp(10)) }
-                  listOf("Small", "Medium", "Large").forEachIndexed { i, t -> rg.addView(RadioButton(this).apply { id = 100 + i; text = t }) }
-                  rg.check(100 + Store.p(this).getInt("size", 1))
+                  set.addView(TextView(this).apply { text = "Default window mode"; textSize = 15f; setPadding(dp(16), dp(8), dp(16), 0) })
+                  val rg = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL; setPadding(dp(12), dp(4), dp(12), dp(10)) }
+                  listOf("Small", "Med", "Large", "Full").forEachIndexed { i, t ->
+                      rg.addView(RadioButton(this).apply { id = 100 + i; text = t; textSize = 13f })
+                  }
+                  rg.check(100 + Store.p(this).getInt("size", 3))
                   rg.setOnCheckedChangeListener { _, id -> Store.p(this).edit().putInt("size", id - 100).apply() }
                   set.addView(rg)
                   h.addView(set, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
@@ -722,24 +1118,48 @@ jobs:
                   count = TextView(this).apply { textSize = 13f; setTextColor(0xFF6B6B70.toInt()); setPadding(dp(4), dp(16), 0, dp(6)) }
                   h.addView(count)
                   updCount()
+
+                  val tabs = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, 0, 0, dp(8)) }
+                  filterTabs.clear()
+                  listOf("All", "Games", "Selected").forEachIndexed { i, label ->
+                      val tab = TextView(this).apply {
+                          text = label; textSize = 13f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
+                          setPadding(dp(16), dp(8), dp(16), dp(8))
+                          setOnClickListener {
+                              filterMode = i
+                              styleTabs()
+                              applyFilter()
+                          }
+                      }
+                      filterTabs.add(tab)
+                      tabs.addView(tab, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(8) })
+                  }
+                  styleTabs()
+                  h.addView(tabs)
+
                   val q = EditText(this).apply {
-                      hint = "Search apps"; setSingleLine(); textSize = 15f; setPadding(dp(16), 0, dp(16), 0)
+                      hint = "Search apps or games"; setSingleLine(); textSize = 15f; setPadding(dp(16), 0, dp(16), 0)
                       background = GradientDrawable().apply { cornerRadius = dp(12).toFloat(); setColor(Color.WHITE) }
                   }
                   q.addTextChangedListener(object : TextWatcher {
                       override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
                       override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
                       override fun afterTextChanged(s: Editable?) {
-                          val t = s.toString().trim().lowercase()
-                          shown = if (t.isEmpty()) all else all.filter { it.label.lowercase().contains(t) }
-                          adapter.notifyDataSetChanged()
+                          searchQuery = s.toString().trim().lowercase()
+                          applyFilter()
                       }
                   })
                   h.addView(q, LinearLayout.LayoutParams(-1, dp(44)).apply { bottomMargin = dp(8) })
                   return h
               }
 
-              private fun updCount() { count.text = "${sel.size} apps in your dock — tap to select" }
+              private fun updCount() {
+                  val gameCount = sel.count { GameUtil.isGame(this, it) }
+                  count.text = if (gameCount > 0)
+                      "${sel.size} selected ($gameCount games) — tap to toggle"
+                  else
+                      "${sel.size} apps in your dock — tap to select"
+              }
 
               private fun row(t: String, ok: Boolean, btn: String, a: () -> Unit = {}) = LinearLayout(this).apply {
                   gravity = Gravity.CENTER_VERTICAL; setPadding(dp(16), dp(8), dp(12), dp(8))
@@ -792,16 +1212,24 @@ jobs:
                           gravity = Gravity.CENTER_VERTICAL; setPadding(dp(16), dp(8), dp(16), dp(8))
                           setBackgroundColor(Color.WHITE)
                           addView(iconView(context, dp(44)), LinearLayout.LayoutParams(dp(44), dp(44)).apply { rightMargin = dp(14) })
-                          addView(TextView(context).apply { textSize = 16f; setTextColor(Color.BLACK); maxLines = 1 }, LinearLayout.LayoutParams(0, -2, 1f))
+                          val textCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+                          textCol.addView(TextView(context).apply { textSize = 16f; setTextColor(Color.BLACK); maxLines = 1 })
+                          textCol.addView(TextView(context).apply { textSize = 11f; setTextColor(0xFF0A84FF.toInt()); typeface = Typeface.DEFAULT_BOLD })
+                          addView(textCol, LinearLayout.LayoutParams(0, -2, 1f))
                           addView(CheckBox(context).apply { isClickable = false; isFocusable = false })
                       }
                       (r.getChildAt(0) as ImageView).setImageBitmap(Ic.get(this@MainActivity, a.pkg, dp(44)))
-                      (r.getChildAt(1) as TextView).text = a.label
+                      val textCol = r.getChildAt(1) as LinearLayout
+                      (textCol.getChildAt(0) as TextView).text = a.label
+                      val badge = textCol.getChildAt(1) as TextView
+                      badge.text = if (a.isGame) "GAME • auto full screen & landscape" else ""
+                      badge.visibility = if (a.isGame) View.VISIBLE else View.GONE
                       (r.getChildAt(2) as CheckBox).isChecked = a.pkg in sel
                       r.setOnClickListener {
                           if (!sel.add(a.pkg)) sel.remove(a.pkg)
                           Store.setSel(this@MainActivity, sel)
-                          updCount(); notifyDataSetChanged()
+                          updCount()
+                          if (filterMode == 2) applyFilter() else notifyDataSetChanged()
                       }
                       return r
                   }
