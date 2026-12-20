@@ -1,8 +1,8 @@
 name: Build HaloFloat APK
 
-# HaloFloat - Floating app windows + Quick bubble menu (Shizuku + Accessibility)
-# Optimized for Android 12+ and Vivo Funtouch OS 12 (e.g., Vivo Y16 4/64)
-# Single-file project: this workflow writes the full Android project and builds the APK.
+# HaloFloat v3 - Shizuku-only VirtualDisplay Floating Window Engine
+# Built specifically for Android 12+ & Vivo Funtouch OS 12 (e.g., Vivo Y16 4/64)
+# Uses a real VirtualDisplay via Shizuku UserService (no Accessibility, no windowingMode 5 dependency)
 # Download the APK from Actions > latest run > Artifacts, or from Releases.
 
 on:
@@ -54,8 +54,12 @@ jobs:
                   applicationId 'com.halofloat.app'
                   minSdk 26
                   targetSdk 33
-                  versionCode 2
-                  versionName '2.0'
+                  versionCode 3
+                  versionName '3.0'
+              }
+
+              buildFeatures {
+                  aidl true
               }
 
               buildTypes {
@@ -85,7 +89,6 @@ jobs:
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
               <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
-              <uses-permission android:name="android.permission.WAKE_LOCK" />
               <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
               <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
 
@@ -99,6 +102,7 @@ jobs:
 
               <application
                   android:allowBackup="false"
+                  android:hardwareAccelerated="true"
                   android:icon="@mipmap/ic_launcher"
                   android:roundIcon="@mipmap/ic_launcher_round"
                   android:label="@string/app_name"
@@ -119,19 +123,6 @@ jobs:
                       android:name=".FloatService"
                       android:exported="false" />
 
-                  <service
-                      android:name=".FloatA11y"
-                      android:exported="true"
-                      android:label="@string/app_name"
-                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
-                      <intent-filter>
-                          <action android:name="android.accessibilityservice.AccessibilityService" />
-                      </intent-filter>
-                      <meta-data
-                          android:name="android.accessibilityservice"
-                          android:resource="@xml/accessibility_service_config" />
-                  </service>
-
                   <receiver
                       android:name=".BootReceiver"
                       android:exported="true">
@@ -149,6 +140,25 @@ jobs:
                       android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
               </application>
           </manifest>
+          EOF
+
+          mkdir -p app/src/main/aidl/com/halofloat/app
+          cat > app/src/main/aidl/com/halofloat/app/IFloatHost.aidl <<'EOF'
+          package com.halofloat.app;
+
+          import android.view.Surface;
+
+          interface IFloatHost {
+              int createDisplay(in Surface surface, int width, int height, int densityDpi);
+              void resizeDisplay(int displayId, int width, int height, int densityDpi);
+              void releaseDisplay(int displayId);
+              boolean launchApp(int displayId, String componentName);
+              boolean injectTouch(int displayId, int action, long downTime, long eventTime, float x, float y);
+              boolean injectKey(int displayId, int keyCode);
+              String runShell(String cmd);
+              String getLastError();
+              void destroy();
+          }
           EOF
 
           mkdir -p app/src/main/java/com/halofloat/app
@@ -178,107 +188,435 @@ jobs:
           }
           EOF
 
-          cat > app/src/main/java/com/halofloat/app/FloatA11y.java <<'EOF'
+          cat > app/src/main/java/com/halofloat/app/FloatHostService.java <<'EOF'
           package com.halofloat.app;
 
-          import android.accessibilityservice.AccessibilityService;
-          import android.content.Intent;
-          import android.content.res.Configuration;
-          import android.os.PowerManager;
-          import android.view.WindowManager;
-          import android.view.accessibility.AccessibilityEvent;
+          import android.content.Context;
+          import android.hardware.display.DisplayManager;
+          import android.hardware.display.VirtualDisplay;
+          import android.hardware.input.InputManager;
+          import android.os.SystemClock;
+          import android.view.InputDevice;
+          import android.view.InputEvent;
+          import android.view.KeyEvent;
+          import android.view.MotionEvent;
+          import android.view.Surface;
+          import java.io.ByteArrayOutputStream;
+          import java.io.InputStream;
+          import java.lang.reflect.Method;
+          import java.util.Map;
+          import java.util.concurrent.ConcurrentHashMap;
+          import java.util.concurrent.atomic.AtomicInteger;
 
           /**
-           * Turn this ON in Settings > Accessibility and the floating bubble appears.
-           * No overlay permission needed, and Android keeps this service alive.
+           * Shizuku UserService running with shell (UID 2000) privileges.
+           * Creates real public VirtualDisplays, launches apps directly onto them,
+           * and injects touch/key events — bypassing OEM windowingMode 5 restrictions.
            */
-          public class FloatA11y extends AccessibilityService {
-              static volatile FloatA11y inst;
-              FloatUI ui;
-              PowerManager.WakeLock wl;
+          public class FloatHostService extends IFloatHost.Stub {
+              private static final int FLAG_PUBLIC = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC;
+              private static final int FLAG_PRESENTATION = DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION;
+              private static final int FLAG_OWN_CONTENT_ONLY = DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY;
+              private static final int FLAG_SUPPORTS_TOUCH = 1 << 6;       // @hide
+              private static final int FLAG_ROTATES_WITH_CONTENT = 1 << 7; // @hide
+              private static final int FLAG_DESTROY_CONTENT_ON_REMOVAL = 1 << 8; // @hide
 
-              @Override
-              protected void onServiceConnected() {
-                  super.onServiceConnected();
-                  inst = this;
+              private final Context ctx;
+              private final Map<Integer, VirtualDisplay> displays = new ConcurrentHashMap<>();
+              private final AtomicInteger counter = new AtomicInteger(1);
+              private volatile String lastError = "";
+
+              private Method setMotionDisplayId;
+              private Method setKeyDisplayId;
+              private Object inputManager;
+              private Method injectInputEvent;
+              private boolean inputInitDone = false;
+
+              public FloatHostService() {
+                  this.ctx = null;
+              }
+
+              public FloatHostService(Context context) {
+                  this.ctx = context;
+              }
+
+              private synchronized void ensureInput() {
+                  if (inputInitDone) return;
+                  inputInitDone = true;
                   try {
-                      stopService(new Intent(this, FloatService.class));
+                      Method getInst = InputManager.class.getDeclaredMethod("getInstance");
+                      getInst.setAccessible(true);
+                      inputManager = getInst.invoke(null);
+                      injectInputEvent = InputManager.class.getDeclaredMethod("injectInputEvent", InputEvent.class, int.class);
+                      injectInputEvent.setAccessible(true);
+                  } catch (Throwable t) {
+                      lastError = "InputManager init: " + t.getMessage();
+                  }
+                  try {
+                      setMotionDisplayId = MotionEvent.class.getMethod("setDisplayId", int.class);
                   } catch (Throwable ignored) {
                   }
-                  ui = new FloatUI(this, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY);
-                  applyWake();
-                  if (!Prefs.getB(this, "hide", false)) ui.show();
-              }
-
-              boolean bubbleShown() {
-                  return ui != null && ui.shown;
-              }
-
-              void setHidden(boolean hidden) {
-                  Prefs.setB(this, "hide", hidden);
-                  if (ui == null) return;
-                  if (hidden) ui.hide();
-                  else ui.show();
-              }
-
-              /** Re-read settings (bubble size, opacity, wake lock). */
-              void reload() {
-                  applyWake();
-                  if (ui != null) ui.reload();
-              }
-
-              void applyWake() {
                   try {
-                      if (Prefs.getB(this, "awake", false)) {
-                          if (wl == null) {
-                              PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
-                              if (pm != null) {
-                                  wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "halofloat:a11y");
-                                  wl.setReferenceCounted(false);
-                              }
+                      setKeyDisplayId = KeyEvent.class.getMethod("setDisplayId", int.class);
+                  } catch (Throwable ignored) {
+                  }
+              }
+
+              @Override
+              public int createDisplay(Surface surface, int width, int height, int densityDpi) {
+                  lastError = "";
+                  if (surface == null || !surface.isValid()) {
+                      lastError = "Invalid surface";
+                      return -1;
+                  }
+                  DisplayManager dm = null;
+                  if (ctx != null) {
+                      dm = (DisplayManager) ctx.getSystemService(Context.DISPLAY_SERVICE);
+                  }
+                  if (dm == null) {
+                      try {
+                          Class<?> dmg = Class.forName("android.hardware.display.DisplayManagerGlobal");
+                          Object global = dmg.getDeclaredMethod("getInstance").invoke(null);
+                          if (global == null) {
+                              lastError = "DisplayManagerGlobal null";
+                              return -1;
                           }
-                          if (wl != null && !wl.isHeld()) wl.acquire();
-                      } else if (wl != null && wl.isHeld()) {
-                          wl.release();
+                      } catch (Throwable ignored) {
                       }
-                  } catch (Throwable ignored) {
+                      lastError = "DisplayManager unavailable in host";
+                      return -1;
+                  }
+
+                  String name = "HaloFloat-" + counter.getAndIncrement();
+                  int[] flagAttempts = new int[]{
+                          FLAG_PUBLIC | FLAG_OWN_CONTENT_ONLY | FLAG_SUPPORTS_TOUCH | FLAG_ROTATES_WITH_CONTENT | FLAG_DESTROY_CONTENT_ON_REMOVAL,
+                          FLAG_PUBLIC | FLAG_OWN_CONTENT_ONLY | FLAG_SUPPORTS_TOUCH,
+                          FLAG_PUBLIC | FLAG_OWN_CONTENT_ONLY | FLAG_PRESENTATION,
+                          FLAG_PUBLIC | FLAG_OWN_CONTENT_ONLY,
+                          FLAG_PUBLIC
+                  };
+
+                  for (int flags : flagAttempts) {
+                      try {
+                          VirtualDisplay vd = dm.createVirtualDisplay(name, width, height, densityDpi, surface, flags);
+                          if (vd != null && vd.getDisplay() != null) {
+                              int id = vd.getDisplay().getDisplayId();
+                              displays.put(id, vd);
+                              return id;
+                          }
+                      } catch (Throwable t) {
+                          lastError = "createVD(flags=" + flags + "): " + t.getClass().getSimpleName() + ": " + t.getMessage();
+                      }
+                  }
+                  return -1;
+              }
+
+              @Override
+              public void resizeDisplay(int displayId, int width, int height, int densityDpi) {
+                  VirtualDisplay vd = displays.get(displayId);
+                  if (vd != null) {
+                      try {
+                          vd.resize(Math.max(120, width), Math.max(160, height), Math.max(120, densityDpi));
+                      } catch (Throwable t) {
+                          lastError = "resize: " + t.getMessage();
+                      }
                   }
               }
 
-              void cleanup() {
-                  inst = null;
-                  if (ui != null) ui.hide();
-                  ui = null;
+              @Override
+              public void releaseDisplay(int displayId) {
+                  VirtualDisplay vd = displays.remove(displayId);
+                  if (vd != null) {
+                      try {
+                          vd.release();
+                      } catch (Throwable ignored) {
+                      }
+                  }
+              }
+
+              @Override
+              public boolean launchApp(int displayId, String componentName) {
+                  if (componentName == null || componentName.trim().isEmpty()) {
+                      lastError = "Empty component";
+                      return false;
+                  }
+                  String comp = componentName.trim();
+                  String cmd = "am start --display " + displayId + " -f 0x10000000 -n " + comp;
+                  String out = runShell(cmd);
+                  if (out.toLowerCase().contains("error:") || out.toLowerCase().contains("exception")) {
+                      // Retry with --user 0 and no extra flags
+                      String out2 = runShell("am start --user 0 --display " + displayId + " -n " + comp);
+                      if (out2.toLowerCase().contains("error:") || out2.toLowerCase().contains("exception")) {
+                          lastError = out2.trim();
+                          return false;
+                      }
+                  }
+                  return true;
+              }
+
+              @Override
+              public boolean injectTouch(int displayId, int action, long downTime, long eventTime, float x, float y) {
+                  ensureInput();
+                  if (inputManager == null || injectInputEvent == null) return false;
+                  MotionEvent ev = null;
                   try {
-                      if (wl != null && wl.isHeld()) wl.release();
-                  } catch (Throwable ignored) {
+                      ev = MotionEvent.obtain(downTime, eventTime, action, x, y, 0);
+                      ev.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+                      if (setMotionDisplayId != null) {
+                          setMotionDisplayId.invoke(ev, displayId);
+                      } else {
+                          return false;
+                      }
+                      Object ok = injectInputEvent.invoke(inputManager, ev, 0);
+                      return ok instanceof Boolean && (Boolean) ok;
+                  } catch (Throwable t) {
+                      lastError = "injectTouch: " + t.getClass().getSimpleName() + ": " + t.getMessage();
+                      return false;
+                  } finally {
+                      if (ev != null) ev.recycle();
                   }
               }
 
               @Override
-              public void onAccessibilityEvent(AccessibilityEvent e) {
+              public boolean injectKey(int displayId, int keyCode) {
+                  ensureInput();
+                  if (inputManager != null && injectInputEvent != null && setKeyDisplayId != null) {
+                      try {
+                          long now = SystemClock.uptimeMillis();
+                          KeyEvent down = new KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0, 0, -1, 0, 0, InputDevice.SOURCE_KEYBOARD);
+                          KeyEvent up = new KeyEvent(now, now + 15, KeyEvent.ACTION_UP, keyCode, 0, 0, -1, 0, 0, InputDevice.SOURCE_KEYBOARD);
+                          setKeyDisplayId.invoke(down, displayId);
+                          setKeyDisplayId.invoke(up, displayId);
+                          injectInputEvent.invoke(inputManager, down, 0);
+                          injectInputEvent.invoke(inputManager, up, 0);
+                          return true;
+                      } catch (Throwable t) {
+                          lastError = "injectKey: " + t.getMessage();
+                      }
+                  }
+                  String out = runShell("input -d " + displayId + " keyevent " + keyCode);
+                  return !out.toLowerCase().contains("error");
               }
 
               @Override
-              public void onInterrupt() {
+              public String runShell(String cmd) {
+                  Process p = null;
+                  InputStream in = null;
+                  try {
+                      p = Runtime.getRuntime().exec(new String[]{"sh", "-c", "(" + cmd + ") 2>&1"});
+                      in = p.getInputStream();
+                      ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                      byte[] buf = new byte[8192];
+                      int n;
+                      while ((n = in.read(buf)) != -1) bo.write(buf, 0, n);
+                      try {
+                          p.waitFor();
+                      } catch (InterruptedException ignored) {
+                      }
+                      return bo.toString("UTF-8");
+                  } catch (Throwable t) {
+                      return "ERR: " + t.getClass().getSimpleName() + ": " + t.getMessage();
+                  } finally {
+                      if (in != null) {
+                          try {
+                              in.close();
+                          } catch (Throwable ignored) {
+                          }
+                      }
+                      if (p != null) {
+                          try {
+                              p.destroy();
+                          } catch (Throwable ignored) {
+                          }
+                      }
+                  }
               }
 
               @Override
-              public void onConfigurationChanged(Configuration c) {
-                  super.onConfigurationChanged(c);
-                  if (ui != null) ui.reload();
+              public String getLastError() {
+                  return lastError == null ? "" : lastError;
               }
 
               @Override
-              public boolean onUnbind(Intent i) {
-                  cleanup();
-                  return super.onUnbind(i);
+              public void destroy() {
+                  for (VirtualDisplay vd : displays.values()) {
+                      try {
+                          vd.release();
+                      } catch (Throwable ignored) {
+                      }
+                  }
+                  displays.clear();
+                  System.exit(0);
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/halofloat/app/Sh.java <<'EOF'
+          package com.halofloat.app;
+
+          import android.content.ComponentName;
+          import android.content.Context;
+          import android.content.ServiceConnection;
+          import android.content.pm.PackageManager;
+          import android.os.IBinder;
+          import java.io.ByteArrayOutputStream;
+          import java.io.InputStream;
+          import java.lang.reflect.Method;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+          import rikka.shizuku.Shizuku;
+
+          /** Manages Shizuku permission, shell commands, and VirtualDisplay UserService binding. */
+          public class Sh {
+              static final ExecutorService EX = Executors.newCachedThreadPool();
+              static final ExecutorService INPUT_EX = Executors.newSingleThreadExecutor();
+
+              private static volatile IFloatHost host;
+              private static volatile boolean binding = false;
+              private static Shizuku.UserServiceArgs boundArgs;
+
+              interface OnHostListener {
+                  void onChanged(boolean connected);
               }
 
-              @Override
-              public void onDestroy() {
-                  cleanup();
-                  super.onDestroy();
+              private static volatile OnHostListener listener;
+
+              static void setListener(OnHostListener l) {
+                  listener = l;
+              }
+
+              private static final ServiceConnection CONN = new ServiceConnection() {
+                  @Override
+                  public void onServiceConnected(ComponentName name, IBinder service) {
+                      binding = false;
+                      host = IFloatHost.Stub.asInterface(service);
+                      OnHostListener l = listener;
+                      if (l != null) l.onChanged(host != null);
+                  }
+
+                  @Override
+                  public void onServiceDisconnected(ComponentName name) {
+                      binding = false;
+                      host = null;
+                      OnHostListener l = listener;
+                      if (l != null) l.onChanged(false);
+                  }
+              };
+
+              static boolean running() {
+                  try {
+                      return Shizuku.pingBinder();
+                  } catch (Throwable t) {
+                      return false;
+                  }
+              }
+
+              static boolean ready() {
+                  try {
+                      return Shizuku.pingBinder()
+                              && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED;
+                  } catch (Throwable t) {
+                      return false;
+                  }
+              }
+
+              static IFloatHost host() {
+                  return host;
+              }
+
+              static boolean hostReady() {
+                  IFloatHost h = host;
+                  if (h == null) return false;
+                  try {
+                      return h.asBinder().isBinderAlive();
+                  } catch (Throwable t) {
+                      host = null;
+                      return false;
+                  }
+              }
+
+              static synchronized void bind(Context ctx) {
+                  if (!ready()) return;
+                  if (hostReady() || binding) return;
+                  binding = true;
+                  try {
+                      boundArgs = new Shizuku.UserServiceArgs(
+                              new ComponentName(ctx.getPackageName(), FloatHostService.class.getName()))
+                              .daemon(false)
+                              .processNameSuffix("vd_host")
+                              .debuggable(false)
+                              .version(3);
+                      Shizuku.bindUserService(boundArgs, CONN);
+                  } catch (Throwable t) {
+                      binding = false;
+                      Launcher.lastLog = "Bind error: " + t.getClass().getSimpleName() + ": " + t.getMessage();
+                  }
+              }
+
+              static synchronized void unbind() {
+                  if (boundArgs != null) {
+                      try {
+                          Shizuku.unbindUserService(boundArgs, CONN, true);
+                      } catch (Throwable ignored) {
+                      }
+                  }
+                  host = null;
+                  binding = false;
+              }
+
+              static void async(Runnable r) {
+                  EX.execute(r);
+              }
+
+              static void input(Runnable r) {
+                  INPUT_EX.execute(r);
+              }
+
+              /** Blocking. Never call on the main thread. */
+              static String run(String cmd) {
+                  if (!ready()) return "";
+                  IFloatHost h = host();
+                  if (h != null) {
+                      try {
+                          return h.runShell(cmd);
+                      } catch (Throwable ignored) {
+                      }
+                  }
+                  Process p = null;
+                  InputStream in = null;
+                  try {
+                      Method m = Shizuku.class.getDeclaredMethod(
+                              "newProcess", String[].class, String[].class, String.class);
+                      m.setAccessible(true);
+                      Object[] args = new Object[]{new String[]{"sh", "-c", "(" + cmd + ") 2>&1"}, null, null};
+                      p = (Process) m.invoke(null, args);
+                      if (p == null) return "";
+                      in = p.getInputStream();
+                      ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                      byte[] buf = new byte[8192];
+                      int n;
+                      while ((n = in.read(buf)) != -1) bo.write(buf, 0, n);
+                      try {
+                          p.waitFor();
+                      } catch (InterruptedException ignored) {
+                      }
+                      return bo.toString("UTF-8");
+                  } catch (Throwable t) {
+                      return "ERR: " + t.getClass().getSimpleName() + ": " + t.getMessage();
+                  } finally {
+                      if (in != null) {
+                          try {
+                              in.close();
+                          } catch (Throwable ignored) {
+                          }
+                      }
+                      if (p != null) {
+                          try {
+                              p.destroy();
+                          } catch (Throwable ignored) {
+                          }
+                      }
+                  }
               }
           }
           EOF
@@ -295,10 +633,9 @@ jobs:
           import android.content.res.Configuration;
           import android.graphics.drawable.Icon;
           import android.os.IBinder;
-          import android.os.PowerManager;
           import android.view.WindowManager;
 
-          /** Fallback mode (without Accessibility): foreground service + overlay permission. */
+          /** Shizuku-only foreground service hosting the floating bubble and menu. */
           public class FloatService extends Service {
               static volatile boolean running = false;
               static final String CH = "halofloat";
@@ -307,7 +644,6 @@ jobs:
               static final String A_REFRESH = "com.halofloat.app.REFRESH";
 
               FloatUI ui;
-              PowerManager.WakeLock wl;
 
               @Override
               public IBinder onBind(Intent i) {
@@ -318,12 +654,8 @@ jobs:
               public void onCreate() {
                   super.onCreate();
                   startForeground(1, notif());
-                  if (FloatA11y.inst != null) {
-                      stopSelf();
-                      return;
-                  }
                   running = true;
-                  applyWake();
+                  if (Sh.ready()) Sh.bind(this);
                   ui = new FloatUI(this, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY);
                   ui.show();
               }
@@ -331,17 +663,16 @@ jobs:
               @Override
               public int onStartCommand(Intent i, int flags, int startId) {
                   startForeground(1, notif());
+                  if (Sh.ready()) Sh.bind(this);
                   String a = i == null ? null : i.getAction();
                   if (A_STOP.equals(a)) {
+                      Launcher.closeAll(this);
                       stopSelf();
                       return START_NOT_STICKY;
                   }
                   if (ui == null) return START_NOT_STICKY;
                   if (A_PANEL.equals(a)) ui.togglePanel();
-                  if (A_REFRESH.equals(a)) {
-                      ui.reload();
-                      applyWake();
-                  }
+                  if (A_REFRESH.equals(a)) ui.reload();
                   return START_STICKY;
               }
 
@@ -356,29 +687,7 @@ jobs:
                   running = false;
                   if (ui != null) ui.hide();
                   ui = null;
-                  try {
-                      if (wl != null && wl.isHeld()) wl.release();
-                  } catch (Throwable ignored) {
-                  }
                   super.onDestroy();
-              }
-
-              void applyWake() {
-                  try {
-                      if (Prefs.getB(this, "awake", false)) {
-                          if (wl == null) {
-                              PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
-                              if (pm != null) {
-                                  wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "halofloat:keep");
-                                  wl.setReferenceCounted(false);
-                              }
-                          }
-                          if (wl != null && !wl.isHeld()) wl.acquire();
-                      } else if (wl != null && wl.isHeld()) {
-                          wl.release();
-                      }
-                  } catch (Throwable ignored) {
-                  }
               }
 
               Notification notif() {
@@ -397,8 +706,8 @@ jobs:
                           new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
                   Notification.Builder b = new Notification.Builder(this, CH)
                           .setSmallIcon(R.drawable.ic_stat)
-                          .setContentTitle("HaloFloat is running")
-                          .setContentText("Tap the bubble to open floating apps")
+                          .setContentTitle("HaloFloat is active")
+                          .setContentText("Shizuku VirtualDisplay floating windows ready")
                           .setContentIntent(main)
                           .setOngoing(true)
                           .addAction(new Notification.Action.Builder(
@@ -410,10 +719,738 @@ jobs:
           }
           EOF
 
+          cat > app/src/main/java/com/halofloat/app/VirtualWindow.java <<'EOF'
+          package com.halofloat.app;
+
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.graphics.Insets;
+          import android.graphics.Outline;
+          import android.graphics.PixelFormat;
+          import android.graphics.Rect;
+          import android.graphics.SurfaceTexture;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.Drawable;
+          import android.graphics.drawable.GradientDrawable;
+          import android.os.Build;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.os.SystemClock;
+          import android.text.TextUtils;
+          import android.view.Gravity;
+          import android.view.KeyEvent;
+          import android.view.MotionEvent;
+          import android.view.Surface;
+          import android.view.TextureView;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.view.ViewOutlineProvider;
+          import android.view.WindowInsets;
+          import android.view.WindowManager;
+          import android.view.WindowMetrics;
+          import android.widget.FrameLayout;
+          import android.widget.ImageView;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          /**
+           * Real floating window backed by a Shizuku VirtualDisplay rendered into a TextureView.
+           * Supports drag-to-move, live resize, Back button, Minimize to mini-bubble, Fullscreen, and Close.
+           */
+          public class VirtualWindow {
+              final Context ctx;
+              final WindowManager wm;
+              final String pkg;
+              final String component;
+              final String label;
+              final Drawable icon;
+              final int densityDpi;
+              final Handler main = new Handler(Looper.getMainLooper());
+              final Runnable onClosed;
+
+              static final Typeface TF_MED = Typeface.create("sans-serif-medium", Typeface.NORMAL);
+
+              View rootView;
+              WindowManager.LayoutParams lp;
+              View miniBubble;
+              WindowManager.LayoutParams miniLp;
+              TextureView textureView;
+              Surface surface;
+              int displayId = -1;
+              int vdW, vdH;
+              boolean minimized = false;
+              boolean closed = false;
+              boolean launched = false;
+
+              VirtualWindow(Context ctx, String pkg, String component, int initX, int initY, int width, int height, Runnable onClosed) {
+                  this.ctx = ctx.getApplicationContext();
+                  this.wm = (WindowManager) this.ctx.getSystemService(Context.WINDOW_SERVICE);
+                  this.pkg = pkg;
+                  this.component = component;
+                  this.onClosed = onClosed;
+                  this.vdW = width;
+                  this.vdH = height;
+                  this.densityDpi = Math.max(160, Math.min(360, (int) (ctx.getResources().getDisplayMetrics().densityDpi * 0.78f)));
+
+                  PackageManager pm = this.ctx.getPackageManager();
+                  String lbl = pkg;
+                  Drawable ic = null;
+                  try {
+                      lbl = pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString();
+                      ic = pm.getApplicationIcon(pkg);
+                  } catch (Throwable ignored) {
+                  }
+                  this.label = lbl;
+                  this.icon = ic;
+
+                  buildAndShow(initX, initY, width, height);
+              }
+
+              int dp(int v) {
+                  return (int) (v * ctx.getResources().getDisplayMetrics().density + 0.5f);
+              }
+
+              int[] screen() {
+                  if (Build.VERSION.SDK_INT >= 30) {
+                      try {
+                          WindowMetrics m = wm.getCurrentWindowMetrics();
+                          Rect r = m.getBounds();
+                          Insets ins = m.getWindowInsets().getInsetsIgnoringVisibility(
+                                  WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars() | WindowInsets.Type.displayCutout());
+                          return new int[]{r.width(), r.height(), ins.top, ins.bottom};
+                      } catch (Throwable ignored) {
+                      }
+                  }
+                  return new int[]{
+                          ctx.getResources().getDisplayMetrics().widthPixels,
+                          ctx.getResources().getDisplayMetrics().heightPixels,
+                          dp(28),
+                          dp(24)
+                  };
+              }
+
+              void toast(final String s) {
+                  main.post(new Runnable() {
+                      @Override
+                      public void run() {
+                          Toast.makeText(ctx, s, Toast.LENGTH_SHORT).show();
+                      }
+                  });
+              }
+
+              ImageView headerBtn(int resId, int tint, View.OnClickListener l) {
+                  ImageView iv = new ImageView(ctx);
+                  iv.setImageResource(resId);
+                  iv.setColorFilter(tint);
+                  int pad = dp(6);
+                  iv.setPadding(pad, pad, pad, pad);
+                  iv.setOnClickListener(l);
+                  return iv;
+              }
+
+              void buildAndShow(int x, int y, int bodyW, int bodyH) {
+                  final int barH = dp(38);
+                  LinearLayout card = new LinearLayout(ctx);
+                  card.setOrientation(LinearLayout.VERTICAL);
+                  GradientDrawable bg = new GradientDrawable();
+                  bg.setColor(0xFF0F141C);
+                  bg.setCornerRadius(dp(16));
+                  bg.setStroke(dp(1), 0x4460A5FA);
+                  card.setBackground(bg);
+                  card.setClipToOutline(true);
+                  card.setOutlineProvider(new ViewOutlineProvider() {
+                      @Override
+                      public void getOutline(View v, Outline o) {
+                          o.setRoundRect(0, 0, v.getWidth(), v.getHeight(), dp(16));
+                      }
+                  });
+
+                  // Title bar (drag to move)
+                  LinearLayout bar = new LinearLayout(ctx);
+                  bar.setOrientation(LinearLayout.HORIZONTAL);
+                  bar.setGravity(Gravity.CENTER_VERTICAL);
+                  bar.setBackgroundColor(0xFF161D29);
+                  bar.setPadding(dp(10), 0, dp(6), 0);
+
+                  if (icon != null) {
+                      ImageView iv = new ImageView(ctx);
+                      iv.setImageDrawable(icon);
+                      LinearLayout.LayoutParams ip = new LinearLayout.LayoutParams(dp(18), dp(18));
+                      ip.rightMargin = dp(8);
+                      bar.addView(iv, ip);
+                  }
+
+                  TextView title = new TextView(ctx);
+                  title.setText(label);
+                  title.setTextSize(12);
+                  title.setTypeface(TF_MED);
+                  title.setTextColor(0xFFF1F5F9);
+                  title.setSingleLine();
+                  title.setEllipsize(TextUtils.TruncateAt.END);
+                  bar.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                  int bs = dp(30);
+                  bar.addView(headerBtn(R.drawable.ic_back, 0xFFCBD5E1, new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          sendBack();
+                      }
+                  }), new LinearLayout.LayoutParams(bs, bs));
+                  bar.addView(headerBtn(R.drawable.ic_minimize, 0xFFCBD5E1, new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          toggleMinimize();
+                      }
+                  }), new LinearLayout.LayoutParams(bs, bs));
+                  bar.addView(headerBtn(R.drawable.ic_fullscreen, 0xFF60A5FA, new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          openFullscreen();
+                      }
+                  }), new LinearLayout.LayoutParams(bs, bs));
+                  bar.addView(headerBtn(R.drawable.ic_close, 0xFFF87171, new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          close();
+                      }
+                  }), new LinearLayout.LayoutParams(bs, bs));
+
+                  bar.setOnTouchListener(new View.OnTouchListener() {
+                      float dx, dy;
+                      int sx, sy;
+
+                      @Override
+                      public boolean onTouch(View v, MotionEvent e) {
+                          if (lp == null) return false;
+                          switch (e.getActionMasked()) {
+                              case MotionEvent.ACTION_DOWN:
+                                  dx = e.getRawX();
+                                  dy = e.getRawY();
+                                  sx = lp.x;
+                                  sy = lp.y;
+                                  return true;
+                              case MotionEvent.ACTION_MOVE:
+                                  int[] s = screen();
+                                  lp.x = Math.max(0, Math.min((int) (sx + e.getRawX() - dx), s[0] - lp.width));
+                                  lp.y = Math.max(s[2], Math.min((int) (sy + e.getRawY() - dy), s[1] - s[3] - barH));
+                                  try {
+                                      wm.updateViewLayout(rootView, lp);
+                                  } catch (Throwable ignored) {
+                                  }
+                                  return true;
+                              default:
+                                  return false;
+                          }
+                      }
+                  });
+
+                  card.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, barH));
+
+                  // Body container with TextureView + subtle resize corner
+                  FrameLayout body = new FrameLayout(ctx);
+                  body.setBackgroundColor(0xFF000000);
+
+                  textureView = new TextureView(ctx);
+                  textureView.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
+                      @Override
+                      public void onSurfaceTextureAvailable(SurfaceTexture st, int w, int h) {
+                          if (closed) return;
+                          st.setDefaultBufferSize(vdW, vdH);
+                          surface = new Surface(st);
+                          initVirtualDisplay();
+                      }
+
+                      @Override
+                      public void onSurfaceTextureSizeChanged(SurfaceTexture st, int w, int h) {
+                          if (closed) return;
+                          st.setDefaultBufferSize(w, h);
+                          vdW = w;
+                          vdH = h;
+                          if (displayId >= 0) {
+                              final int id = displayId;
+                              Sh.async(new Runnable() {
+                                  @Override
+                                  public void run() {
+                                      IFloatHost hHost = Sh.host();
+                                      if (hHost != null) {
+                                          try {
+                                              hHost.resizeDisplay(id, vdW, vdH, densityDpi);
+                                          } catch (Throwable ignored) {
+                                          }
+                                      }
+                                  }
+                              });
+                          }
+                      }
+
+                      @Override
+                      public boolean onSurfaceTextureDestroyed(SurfaceTexture st) {
+                          return true;
+                      }
+
+                      @Override
+                      public void onSurfaceTextureUpdated(SurfaceTexture st) {
+                      }
+                  });
+
+                  textureView.setOnTouchListener(new View.OnTouchListener() {
+                      long downTime = 0L;
+                      float downX, downY;
+
+                      @Override
+                      public boolean onTouch(View v, MotionEvent ev) {
+                          if (displayId < 0 || v.getWidth() <= 0 || v.getHeight() <= 0) return true;
+                          final int action = ev.getActionMasked();
+                          final float mx = ev.getX() * vdW / (float) v.getWidth();
+                          final float my = ev.getY() * vdH / (float) v.getHeight();
+                          final long now = SystemClock.uptimeMillis();
+                          if (action == MotionEvent.ACTION_DOWN) {
+                              downTime = now;
+                              downX = mx;
+                              downY = my;
+                          }
+                          final long dt = downTime;
+                          final int id = displayId;
+                          final float fx = mx, fy = my;
+                          final float sx = downX, sy = downY;
+
+                          Sh.input(new Runnable() {
+                              @Override
+                              public void run() {
+                                  IFloatHost host = Sh.host();
+                                  boolean ok = false;
+                                  if (host != null) {
+                                      try {
+                                          ok = host.injectTouch(id, action, dt, now, fx, fy);
+                                      } catch (Throwable ignored) {
+                                      }
+                                  }
+                                  // Fallback for devices blocking injectInputEvent
+                                  if (!ok && action == MotionEvent.ACTION_UP) {
+                                      float dist = (float) Math.hypot(fx - sx, fy - sy);
+                                      if (dist < 16f) {
+                                          Sh.run("input -d " + id + " tap " + Math.round(fx) + " " + Math.round(fy));
+                                      } else {
+                                          Sh.run("input -d " + id + " swipe "
+                                                  + Math.round(sx) + " " + Math.round(sy) + " "
+                                                  + Math.round(fx) + " " + Math.round(fy) + " 180");
+                                      }
+                                  }
+                              }
+                          });
+                          return true;
+                      }
+                  });
+
+                  body.addView(textureView, new FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+                  // Resize grip bottom-right
+                  ImageView grip = new ImageView(ctx);
+                  grip.setImageResource(R.drawable.ic_resize);
+                  grip.setColorFilter(0xAAFFFFFF);
+                  grip.setPadding(dp(4), dp(4), dp(4), dp(4));
+                  grip.setOnTouchListener(new View.OnTouchListener() {
+                      float rx, ry;
+                      int sw, sh;
+
+                      @Override
+                      public boolean onTouch(View v, MotionEvent e) {
+                          if (lp == null) return false;
+                          switch (e.getActionMasked()) {
+                              case MotionEvent.ACTION_DOWN:
+                                  rx = e.getRawX();
+                                  ry = e.getRawY();
+                                  sw = lp.width;
+                                  sh = lp.height;
+                                  return true;
+                              case MotionEvent.ACTION_MOVE:
+                                  int[] s = screen();
+                                  int nw = Math.max(dp(180), Math.min((int) (sw + e.getRawX() - rx), s[0] - lp.x));
+                                  int nh = Math.max(dp(240), Math.min((int) (sh + e.getRawY() - ry), s[1] - s[3] - lp.y));
+                                  lp.width = nw;
+                                  lp.height = nh;
+                                  try {
+                                      wm.updateViewLayout(rootView, lp);
+                                  } catch (Throwable ignored) {
+                                  }
+                                  return true;
+                              default:
+                                  return false;
+                          }
+                      }
+                  });
+                  FrameLayout.LayoutParams gp = new FrameLayout.LayoutParams(dp(24), dp(24), Gravity.BOTTOM | Gravity.END);
+                  body.addView(grip, gp);
+
+                  card.addView(body, new LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+                  rootView = card;
+                  lp = new WindowManager.LayoutParams(
+                          bodyW, bodyH + barH,
+                          WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                                  | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
+                                  | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                          PixelFormat.TRANSLUCENT);
+                  lp.gravity = Gravity.TOP | Gravity.START;
+                  lp.x = x;
+                  lp.y = y;
+
+                  try {
+                      wm.addView(rootView, lp);
+                  } catch (Throwable t) {
+                      Launcher.lastLog = "Window overlay failed: " + t.getClass().getSimpleName() + ": " + t.getMessage();
+                      toast("Cannot add floating window");
+                      close();
+                  }
+              }
+
+              void initVirtualDisplay() {
+                  Sh.async(new Runnable() {
+                      @Override
+                      public void run() {
+                          IFloatHost host = Sh.host();
+                          if (host == null) {
+                              Sh.bind(ctx);
+                              for (int i = 0; i < 12 && (host = Sh.host()) == null; i++) {
+                                  try {
+                                      Thread.sleep(200);
+                                  } catch (InterruptedException ignored) {
+                                  }
+                              }
+                          }
+                          if (host == null || closed) {
+                              Launcher.lastLog = "Shizuku VirtualDisplay host not connected yet. Try again.";
+                              toast("Shizuku host not ready - tap again");
+                              main.post(new Runnable() {
+                                  @Override
+                                  public void run() {
+                                      close();
+                                  }
+                              });
+                              return;
+                          }
+                          try {
+                              int id = host.createDisplay(surface, vdW, vdH, densityDpi);
+                              if (id < 0) {
+                                  String err = host.getLastError();
+                                  Launcher.lastLog = "createDisplay failed: " + err;
+                                  toast("VirtualDisplay blocked: " + (err.isEmpty() ? "unknown" : err));
+                                  main.post(new Runnable() {
+                                      @Override
+                                      public void run() {
+                                          close();
+                                      }
+                                  });
+                                  return;
+                              }
+                              displayId = id;
+                              boolean ok = host.launchApp(displayId, component);
+                              launched = ok;
+                              Launcher.lastLog = "VirtualDisplay #" + displayId + " created (" + vdW + "x" + vdH + " @ " + densityDpi + "dpi)\n"
+                                      + "Launch " + component + ": " + (ok ? "OK" : host.getLastError());
+                              if (!ok) {
+                                  toast("Launch issue - check Last launch log");
+                              }
+                          } catch (Throwable t) {
+                              Launcher.lastLog = "Host error: " + t.getClass().getSimpleName() + ": " + t.getMessage();
+                              toast("VirtualDisplay error: " + t.getClass().getSimpleName());
+                              main.post(new Runnable() {
+                                  @Override
+                                  public void run() {
+                                      close();
+                                  }
+                              });
+                          }
+                      }
+                  });
+              }
+
+              void sendBack() {
+                  if (displayId < 0) return;
+                  final int id = displayId;
+                  Sh.input(new Runnable() {
+                      @Override
+                      public void run() {
+                          IFloatHost host = Sh.host();
+                          if (host != null) {
+                              try {
+                                  host.injectKey(id, KeyEvent.KEYCODE_BACK);
+                                  return;
+                              } catch (Throwable ignored) {
+                              }
+                          }
+                          Sh.run("input -d " + id + " keyevent 4");
+                      }
+                  });
+              }
+
+              void openFullscreen() {
+                  close();
+                  Intent li = ctx.getPackageManager().getLaunchIntentForPackage(pkg);
+                  if (li != null) {
+                      li.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                      try {
+                          ctx.startActivity(li);
+                      } catch (Throwable ignored) {
+                      }
+                  }
+              }
+
+              void toggleMinimize() {
+                  if (closed) return;
+                  if (!minimized) {
+                      minimized = true;
+                      if (rootView != null) rootView.setVisibility(View.GONE);
+                      showMiniBubble();
+                  } else {
+                      minimized = false;
+                      removeMiniBubble();
+                      if (rootView != null) rootView.setVisibility(View.VISIBLE);
+                  }
+              }
+
+              void showMiniBubble() {
+                  if (miniBubble != null) return;
+                  int size = dp(48);
+                  FrameLayout f = new FrameLayout(ctx);
+                  GradientDrawable g = new GradientDrawable();
+                  g.setShape(GradientDrawable.OVAL);
+                  g.setColor(0xEE161D29);
+                  g.setStroke(dp(2), 0xFF3B82F6);
+                  f.setBackground(g);
+                  ImageView iv = new ImageView(ctx);
+                  if (icon != null) iv.setImageDrawable(icon);
+                  else iv.setImageResource(R.drawable.ic_layers);
+                  iv.setClipToOutline(true);
+                  iv.setOutlineProvider(new ViewOutlineProvider() {
+                      @Override
+                      public void getOutline(View v, Outline o) {
+                          o.setOval(0, 0, v.getWidth(), v.getHeight());
+                      }
+                  });
+                  f.addView(iv, new FrameLayout.LayoutParams(dp(34), dp(34), Gravity.CENTER));
+                  miniBubble = f;
+                  miniLp = new WindowManager.LayoutParams(
+                          size, size,
+                          WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                          PixelFormat.TRANSLUCENT);
+                  miniLp.gravity = Gravity.TOP | Gravity.START;
+                  miniLp.x = lp != null ? lp.x : dp(12);
+                  miniLp.y = lp != null ? lp.y : dp(140);
+                  f.setOnTouchListener(new View.OnTouchListener() {
+                      float dx, dy;
+                      int sx, sy;
+                      boolean moved;
+
+                      @Override
+                      public boolean onTouch(View v, MotionEvent e) {
+                          switch (e.getActionMasked()) {
+                              case MotionEvent.ACTION_DOWN:
+                                  dx = e.getRawX();
+                                  dy = e.getRawY();
+                                  sx = miniLp.x;
+                                  sy = miniLp.y;
+                                  moved = false;
+                                  return true;
+                              case MotionEvent.ACTION_MOVE:
+                                  float mx = e.getRawX() - dx;
+                                  float my = e.getRawY() - dy;
+                                  if (!moved && Math.hypot(mx, my) > dp(8)) moved = true;
+                                  if (moved) {
+                                      int[] s = screen();
+                                      miniLp.x = Math.max(0, Math.min((int) (sx + mx), s[0] - size));
+                                      miniLp.y = Math.max(s[2], Math.min((int) (sy + my), s[1] - s[3] - size));
+                                      try {
+                                          wm.updateViewLayout(v, miniLp);
+                                      } catch (Throwable ignored) {
+                                      }
+                                  }
+                                  return true;
+                              case MotionEvent.ACTION_UP:
+                                  if (!moved) toggleMinimize();
+                                  return true;
+                              default:
+                                  return false;
+                          }
+                      }
+                  });
+                  try {
+                      wm.addView(miniBubble, miniLp);
+                  } catch (Throwable ignored) {
+                  }
+              }
+
+              void removeMiniBubble() {
+                  if (miniBubble != null) {
+                      try {
+                          wm.removeView(miniBubble);
+                      } catch (Throwable ignored) {
+                      }
+                      miniBubble = null;
+                  }
+              }
+
+              void close() {
+                  if (closed) return;
+                  closed = true;
+                  removeMiniBubble();
+                  if (rootView != null) {
+                      try {
+                          wm.removeView(rootView);
+                      } catch (Throwable ignored) {
+                      }
+                      rootView = null;
+                  }
+                  final int id = displayId;
+                  displayId = -1;
+                  if (id >= 0) {
+                      Sh.async(new Runnable() {
+                          @Override
+                          public void run() {
+                              IFloatHost host = Sh.host();
+                              if (host != null) {
+                                  try {
+                                      host.releaseDisplay(id);
+                                  } catch (Throwable ignored) {
+                                  }
+                              }
+                          }
+                      });
+                  }
+                  if (surface != null) {
+                      try {
+                          surface.release();
+                      } catch (Throwable ignored) {
+                      }
+                      surface = null;
+                  }
+                  if (onClosed != null) onClosed.run();
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/halofloat/app/Launcher.java <<'EOF'
+          package com.halofloat.app;
+
+          import android.content.Context;
+          import android.content.Intent;
+          import android.graphics.Point;
+          import android.hardware.display.DisplayManager;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.provider.Settings;
+          import android.view.Display;
+          import android.widget.Toast;
+          import java.util.ArrayList;
+          import java.util.Collections;
+          import java.util.List;
+
+          /**
+           * Launches apps inside Shizuku VirtualDisplay floating windows (works even when OEM
+           * native freeform / windowingMode 5 is blocked on Android 12 & Vivo Funtouch OS 12).
+           */
+          public class Launcher {
+              static final List<VirtualWindow> WINDOWS = Collections.synchronizedList(new ArrayList<VirtualWindow>());
+              static final Handler MAIN = new Handler(Looper.getMainLooper());
+              static volatile String lastLog = "No floating window launched yet.";
+              static int n = 0;
+
+              static void toastMain(final Context c, final String msg) {
+                  MAIN.post(new Runnable() {
+                      @Override
+                      public void run() {
+                          Toast.makeText(c.getApplicationContext(), msg, Toast.LENGTH_SHORT).show();
+                      }
+                  });
+              }
+
+              static int[] windowRect(Context c) {
+                  Point p = new Point();
+                  try {
+                      DisplayManager dm = (DisplayManager) c.getSystemService(Context.DISPLAY_SERVICE);
+                      Display d = dm != null ? dm.getDisplay(Display.DEFAULT_DISPLAY) : null;
+                      if (d != null) d.getRealSize(p);
+                  } catch (Throwable ignored) {
+                  }
+                  if (p.x <= 0 || p.y <= 0) {
+                      p.x = c.getResources().getDisplayMetrics().widthPixels;
+                      p.y = c.getResources().getDisplayMetrics().heightPixels;
+                  }
+                  int i = Math.max(0, Math.min(2, Prefs.getI(c, "size", 1)));
+                  float[] fw = {0.62f, 0.78f, 0.90f};
+                  float[] fh = {0.42f, 0.56f, 0.70f};
+                  int w = (int) (p.x * fw[i]);
+                  int h = (int) (p.y * fh[i]);
+                  int step = (int) (18 * c.getResources().getDisplayMetrics().density);
+                  int off = (n++ % 4) * step;
+                  int x = Math.max(0, Math.min((p.x - w) / 2 + off, p.x - w));
+                  int y = Math.max((int) (p.y * 0.08f), Math.min((int) (p.y * 0.12f) + off, p.y - h));
+                  return new int[]{x, y, w, h};
+              }
+
+              static void open(final Context c, final String pkg) {
+                  final Intent li = c.getPackageManager().getLaunchIntentForPackage(pkg);
+                  if (li == null || li.getComponent() == null) {
+                      toastMain(c, "App not found");
+                      lastLog = "No launcher intent for " + pkg;
+                      return;
+                  }
+                  if (!Sh.ready()) {
+                      toastMain(c, "Connect Shizuku first");
+                      lastLog = "Shizuku not connected. Start Shizuku and grant permission.";
+                      return;
+                  }
+                  if (!Settings.canDrawOverlays(c)) {
+                      toastMain(c, "Grant Overlay permission first");
+                      lastLog = "SYSTEM_ALERT_WINDOW not granted.";
+                      return;
+                  }
+                  if (!Sh.hostReady()) {
+                      Sh.bind(c);
+                  }
+                  final String comp = li.getComponent().flattenToShortString();
+                  final int[] r = windowRect(c);
+                  MAIN.post(new Runnable() {
+                      @Override
+                      public void run() {
+                          final VirtualWindow[] ref = new VirtualWindow[1];
+                          ref[0] = new VirtualWindow(c, pkg, comp, r[0], r[1], r[2], r[3], new Runnable() {
+                              @Override
+                              public void run() {
+                                  if (ref[0] != null) WINDOWS.remove(ref[0]);
+                              }
+                          });
+                          WINDOWS.add(ref[0]);
+                      }
+                  });
+              }
+
+              static void closeAll(final Context c) {
+                  final List<VirtualWindow> snap;
+                  synchronized (WINDOWS) {
+                      snap = new ArrayList<>(WINDOWS);
+                      WINDOWS.clear();
+                  }
+                  MAIN.post(new Runnable() {
+                      @Override
+                      public void run() {
+                          for (VirtualWindow w : snap) w.close();
+                          if (!snap.isEmpty()) toastMain(c, "Closed " + snap.size() + " floating window(s)");
+                      }
+                  });
+              }
+          }
+          EOF
+
           cat > app/src/main/java/com/halofloat/app/FloatUI.java <<'EOF'
           package com.halofloat.app;
 
-          import android.accessibilityservice.AccessibilityService;
           import android.animation.ValueAnimator;
           import android.content.Context;
           import android.content.Intent;
@@ -452,7 +1489,7 @@ jobs:
           import java.util.ArrayList;
           import java.util.List;
 
-          /** The floating bubble + quick menu panel with real vector icons and system fonts. */
+          /** Shizuku-only floating bubble and quick menu panel with real vector icons & system fonts. */
           public class FloatUI {
               final Context ctx;
               final int type;
@@ -504,13 +1541,10 @@ jobs:
                   if (was) show();
               }
 
-              // ---------- helpers ----------
-
               int dp(int v) {
                   return (int) (v * ctx.getResources().getDisplayMetrics().density + 0.5f);
               }
 
-              /** Returns {width, height, topInset, bottomInset}. */
               int[] screen() {
                   if (Build.VERSION.SDK_INT >= 30) {
                       try {
@@ -533,13 +1567,7 @@ jobs:
                       p.x = ctx.getResources().getDisplayMetrics().widthPixels;
                       p.y = ctx.getResources().getDisplayMetrics().heightPixels;
                   }
-                  int top = statusBarFallback();
-                  return new int[]{p.x, p.y, top, dp(24)};
-              }
-
-              int statusBarFallback() {
-                  int id = ctx.getResources().getIdentifier("status_bar_height", "dimen", "android");
-                  return id > 0 ? ctx.getResources().getDimensionPixelSize(id) : dp(28);
+                  return new int[]{p.x, p.y, dp(28), dp(24)};
               }
 
               void toast(final String s) {
@@ -561,8 +1589,6 @@ jobs:
                   }
               }
 
-              // ---------- bubble ----------
-
               static class Bubble extends View {
                   final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
 
@@ -574,27 +1600,20 @@ jobs:
                   protected void onDraw(Canvas c) {
                       float w = getWidth();
                       float r = w / 2f;
-                      // Outer dark glass circle
                       p.setStyle(Paint.Style.FILL);
                       p.setColor(0xE6141820);
                       c.drawCircle(r, r, r - 2f, p);
-                      // Subtle electric blue rim
                       p.setStyle(Paint.Style.STROKE);
                       p.setStrokeWidth(Math.max(2f, w * 0.045f));
                       p.setColor(0xAA3B82F6);
                       c.drawCircle(r, r, r - Math.max(2f, w * 0.03f), p);
-                      // Inner layered window mark (back card)
                       p.setStyle(Paint.Style.FILL);
                       p.setColor(0x8860A5FA);
-                      float bLeft = w * 0.27f, bTop = w * 0.27f, bRight = w * 0.65f, bBottom = w * 0.65f;
-                      c.drawRoundRect(bLeft, bTop, bRight, bBottom, w * 0.08f, w * 0.08f, p);
-                      // Front card
+                      c.drawRoundRect(w * 0.27f, w * 0.27f, w * 0.65f, w * 0.65f, w * 0.08f, w * 0.08f, p);
                       p.setColor(0xFFFFFFFF);
-                      float fLeft = w * 0.35f, fTop = w * 0.35f, fRight = w * 0.73f, fBottom = w * 0.73f;
-                      c.drawRoundRect(fLeft, fTop, fRight, fBottom, w * 0.08f, w * 0.08f, p);
-                      // Top bar accent inside front card
+                      c.drawRoundRect(w * 0.35f, w * 0.35f, w * 0.73f, w * 0.73f, w * 0.08f, w * 0.08f, p);
                       p.setColor(0xFF2563EB);
-                      c.drawRoundRect(fLeft + w * 0.05f, fTop + w * 0.06f, fRight - w * 0.05f, fTop + w * 0.13f, w * 0.03f, w * 0.03f, p);
+                      c.drawRoundRect(w * 0.40f, w * 0.41f, w * 0.68f, w * 0.48f, w * 0.03f, w * 0.03f, p);
                   }
               }
 
@@ -666,15 +1685,14 @@ jobs:
                                   | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                           PixelFormat.TRANSLUCENT);
                   bp.gravity = Gravity.TOP | Gravity.START;
-                  int edgePad = dp(4);
-                  bp.x = Math.max(edgePad, Math.min(Prefs.getI(ctx, "bx", s[0] - size - edgePad), s[0] - size - edgePad));
+                  int pad = dp(4);
+                  bp.x = Math.max(pad, Math.min(Prefs.getI(ctx, "bx", s[0] - size - pad), s[0] - size - pad));
                   bp.y = Math.max(s[2], Math.min(Prefs.getI(ctx, "by", s[1] / 3), s[1] - s[3] - size));
                   bubble.setOnTouchListener(touch);
                   try {
                       wm.addView(bubble, bp);
                   } catch (Throwable t) {
                       bubble = null;
-                      Launcher.lastLog = "Bubble error: " + t.getClass().getSimpleName() + ": " + t.getMessage();
                       toast("Cannot show bubble (" + t.getClass().getSimpleName() + ")");
                       return;
                   }
@@ -698,8 +1716,8 @@ jobs:
                   if (bubble == null || bp == null) return;
                   int[] s = screen();
                   int size = bp.width;
-                  int edgePad = dp(4);
-                  int target = (bp.x + size / 2 < s[0] / 2) ? edgePad : Math.max(edgePad, s[0] - size - edgePad);
+                  int pad = dp(4);
+                  int target = (bp.x + size / 2 < s[0] / 2) ? pad : Math.max(pad, s[0] - size - pad);
                   final int ty = Math.max(s[2], Math.min(bp.y, s[1] - s[3] - size));
                   if (snapAnim != null) snapAnim.cancel();
                   snapAnim = ValueAnimator.ofInt(bp.x, target);
@@ -720,8 +1738,6 @@ jobs:
                   Prefs.setI(ctx, "bx", target);
                   Prefs.setI(ctx, "by", ty);
               }
-
-              // ---------- panel ----------
 
               void togglePanel() {
                   if (panel != null) closePanel();
@@ -779,7 +1795,6 @@ jobs:
                   return col;
               }
 
-              /** Real vector icon tile for quick tools (no emojis). */
               View tool(int iconRes, String name, final Runnable action) {
                   FrameLayout badge = new FrameLayout(ctx);
                   GradientDrawable g = new GradientDrawable();
@@ -821,38 +1836,28 @@ jobs:
                   return c;
               }
 
-              View gTool(int iconRes, String name, final int ga, final String cmd, final boolean close) {
+              View shTool(int iconRes, String name, final String cmd) {
                   return tool(iconRes, name, new Runnable() {
                       @Override
                       public void run() {
-                          runTool(ga, cmd, close);
+                          if (!Sh.ready()) {
+                              toast("Connect Shizuku first");
+                              return;
+                          }
+                          closePanel();
+                          h.postDelayed(new Runnable() {
+                              @Override
+                              public void run() {
+                                  Sh.async(new Runnable() {
+                                      @Override
+                                      public void run() {
+                                          Sh.run(cmd);
+                                      }
+                                  });
+                              }
+                          }, 220);
                       }
                   });
-              }
-
-              void runTool(final int ga, final String cmd, boolean close) {
-                  final FloatA11y a = FloatA11y.inst;
-                  final boolean viaA11y = a != null && ga > 0;
-                  if (!viaA11y && !Sh.ready()) {
-                      toast("Turn on Accessibility or connect Shizuku");
-                      return;
-                  }
-                  if (close) closePanel();
-                  h.postDelayed(new Runnable() {
-                      @Override
-                      public void run() {
-                          if (viaA11y) {
-                              a.performGlobalAction(ga);
-                          } else {
-                              Sh.async(new Runnable() {
-                                  @Override
-                                  public void run() {
-                                      Sh.run(cmd);
-                                  }
-                              });
-                          }
-                      }
-                  }, close ? 280 : 0);
               }
 
               void volume(boolean up) {
@@ -930,7 +1935,6 @@ jobs:
                   card.setPadding(dp(14), dp(16), dp(14), dp(14));
                   card.setClickable(true);
 
-                  // Header with real icon
                   LinearLayout head = new LinearLayout(ctx);
                   head.setOrientation(LinearLayout.HORIZONTAL);
                   head.setGravity(Gravity.CENTER_VERTICAL);
@@ -943,7 +1947,8 @@ jobs:
                   blp.rightMargin = dp(8);
                   head.addView(brand, blp);
 
-                  boolean ok = Sh.ready();
+                  boolean ok = Sh.hostReady();
+                  boolean sr = Sh.ready();
                   LinearLayout ht = new LinearLayout(ctx);
                   ht.setOrientation(LinearLayout.VERTICAL);
                   TextView title = new TextView(ctx);
@@ -952,24 +1957,24 @@ jobs:
                   title.setTypeface(TF_MED);
                   title.setTextColor(0xFFFFFFFF);
                   TextView status = new TextView(ctx);
-                  status.setText(ok ? "Freeform ready (Shizuku ON)" : "Shizuku OFF - trying native freeform");
+                  status.setText(ok ? "VirtualDisplay engine active" : (sr ? "Connecting Shizuku host..." : "Shizuku OFF - connect first"));
                   status.setTextSize(11);
                   status.setTypeface(TF_REG);
-                  status.setTextColor(ok ? 0xFF34D399 : 0xFFFBBF24);
+                  status.setTextColor(ok ? 0xFF34D399 : (sr ? 0xFFFBBF24 : 0xFFF87171));
                   ht.addView(title);
                   ht.addView(status);
                   head.addView(ht, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
                   card.addView(head);
 
-                  card.addView(label("Quick tools"));
+                  card.addView(label("Quick tools (Shizuku)"));
                   List<View> tools = new ArrayList<>();
-                  tools.add(gTool(R.drawable.ic_home, "Home", AccessibilityService.GLOBAL_ACTION_HOME, "input keyevent 3", true));
-                  tools.add(gTool(R.drawable.ic_back, "Back", AccessibilityService.GLOBAL_ACTION_BACK, "input keyevent 4", true));
-                  tools.add(gTool(R.drawable.ic_recents, "Recents", AccessibilityService.GLOBAL_ACTION_RECENTS, "input keyevent 187", true));
-                  tools.add(gTool(R.drawable.ic_screenshot, "Shot", AccessibilityService.GLOBAL_ACTION_TAKE_SCREENSHOT, "input keyevent 120", true));
-                  tools.add(gTool(R.drawable.ic_notif, "Notifs", AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS, "cmd statusbar expand-notifications", true));
-                  tools.add(gTool(R.drawable.ic_quick_settings, "Panel", AccessibilityService.GLOBAL_ACTION_QUICK_SETTINGS, "cmd statusbar expand-settings", true));
-                  tools.add(gTool(R.drawable.ic_lock, "Lock", AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN, "input keyevent 26", true));
+                  tools.add(shTool(R.drawable.ic_home, "Home", "input keyevent 3"));
+                  tools.add(shTool(R.drawable.ic_back, "Back", "input keyevent 4"));
+                  tools.add(shTool(R.drawable.ic_recents, "Recents", "input keyevent 187"));
+                  tools.add(shTool(R.drawable.ic_screenshot, "Shot", "input keyevent 120"));
+                  tools.add(shTool(R.drawable.ic_notif, "Notifs", "cmd statusbar expand-notifications"));
+                  tools.add(shTool(R.drawable.ic_quick_settings, "Panel", "cmd statusbar expand-settings"));
+                  tools.add(shTool(R.drawable.ic_lock, "Lock", "input keyevent 26"));
                   tools.add(tool(R.drawable.ic_vol_down, "Vol -", new Runnable() {
                       @Override
                       public void run() {
@@ -1001,7 +2006,7 @@ jobs:
                   }
                   if (cells.isEmpty()) {
                       TextView t = new TextView(ctx);
-                      t.setText("No apps selected yet. Open HaloFloat to add apps.");
+                      t.setText("No apps selected yet. Open HaloFloat to pick apps.");
                       t.setTextColor(0xFF94A3B8);
                       t.setTextSize(13);
                       t.setTypeface(TF_REG);
@@ -1061,252 +2066,6 @@ jobs:
                   } catch (Throwable t) {
                       toast("Cannot show menu (" + t.getClass().getSimpleName() + ")");
                   }
-              }
-          }
-          EOF
-
-          cat > app/src/main/java/com/halofloat/app/Launcher.java <<'EOF'
-          package com.halofloat.app;
-
-          import android.app.ActivityOptions;
-          import android.content.Context;
-          import android.content.Intent;
-          import android.graphics.Point;
-          import android.graphics.Rect;
-          import android.hardware.display.DisplayManager;
-          import android.os.Build;
-          import android.os.Handler;
-          import android.os.Looper;
-          import android.view.Display;
-          import android.widget.Toast;
-          import java.lang.reflect.Method;
-          import java.util.Collections;
-          import java.util.LinkedHashSet;
-          import java.util.Set;
-          import java.util.regex.Matcher;
-          import java.util.regex.Pattern;
-
-          /**
-           * Opens apps in freeform (floating) windows.
-           * Improved for Android 12 & Vivo Funtouch OS 12 (e.g., Vivo Y16 4/64):
-           * - Sets enable_non_resizable_multi_window=1 alongside freeform flags
-           * - Tries to convert existing fullscreen tasks into freeform mode
-           * - Polls for Task ID up to 3.5s (handles slower cold starts on 4GB RAM)
-           * - Uses improved Task regex matching A=, affinity=, realActivity=, topActivity=
-           * - Falls back to native ActivityOptions.setLaunchWindowingMode(5) if Shizuku is off
-           * - Saves diagnostic output in lastLog so failures are visible instead of silent
-           */
-          public class Launcher {
-              static final Set<String> OPENED = Collections.synchronizedSet(new LinkedHashSet<String>());
-              static final Handler MAIN = new Handler(Looper.getMainLooper());
-              static volatile String lastLog = "No app launched yet.";
-              static int n = 0;
-              static boolean prepared = false;
-
-              static void toastMain(final Context c, final String msg) {
-                  MAIN.post(new Runnable() {
-                      @Override
-                      public void run() {
-                          Toast.makeText(c.getApplicationContext(), msg, Toast.LENGTH_SHORT).show();
-                      }
-                  });
-              }
-
-              static int[] bounds(Context c) {
-                  Point p = new Point();
-                  try {
-                      DisplayManager dm = (DisplayManager) c.getSystemService(Context.DISPLAY_SERVICE);
-                      Display d = dm != null ? dm.getDisplay(Display.DEFAULT_DISPLAY) : null;
-                      if (d != null) d.getRealSize(p);
-                  } catch (Throwable ignored) {
-                  }
-                  if (p.x <= 0 || p.y <= 0) {
-                      p.x = c.getResources().getDisplayMetrics().widthPixels;
-                      p.y = c.getResources().getDisplayMetrics().heightPixels;
-                  }
-                  int i = Math.max(0, Math.min(2, Prefs.getI(c, "size", 1)));
-                  float[] fw = {0.66f, 0.86f, 0.96f};
-                  float[] fh = {0.44f, 0.60f, 0.76f};
-                  int w = (int) (p.x * fw[i]);
-                  int h = (int) (p.y * fh[i]);
-                  int step = (int) (20 * c.getResources().getDisplayMetrics().density);
-                  int off = (n++ % 5) * step;
-                  int l = Math.max(0, Math.min((p.x - w) / 2 + off, p.x - w));
-                  int t = Math.max((int) (p.y * 0.06f), Math.min((int) (p.y * 0.09f) + off, p.y - h));
-                  return new int[]{l, t, l + w, t + h};
-              }
-
-              /** Ensures Android 12+ freeform global flags are enabled. Returns human-readable report. */
-              static String ensureFreeformFlags() {
-                  String before = Sh.run("settings get global enable_freeform_support").trim();
-                  String cmd = "settings put global enable_freeform_support 1;"
-                          + "settings put global force_resizable_activities 1;"
-                          + "settings put global enable_non_resizable_multi_window 1;"
-                          + "settings put global freeform_window_management 1;"
-                          + "echo freeform=$(settings get global enable_freeform_support);"
-                          + "echo resizable=$(settings get global force_resizable_activities);"
-                          + "echo non_resizable=$(settings get global enable_non_resizable_multi_window);"
-                          + "echo wm_freeform=$(settings get global freeform_window_management)";
-                  String out = Sh.run(cmd).trim();
-                  prepared = true;
-                  boolean neededReboot = "0".equals(before) || "null".equals(before) || before.isEmpty();
-                  return out + (neededReboot ? "\nNote: Restart phone once if freeform was just turned ON." : "");
-              }
-
-              static String findTaskId(String pkg) {
-                  String q = Pattern.quote(pkg);
-                  // Android 12 dumpsys activity activities format
-                  String d = Sh.run("dumpsys activity activities | grep -E 'Task\\{|TaskRecord\\{'");
-                  Pattern p1 = Pattern.compile(
-                          "Task(?:Record)?\\{[^\\n]*?#(\\d+)[^\\n]*(?:A=|affinity=|realActivity=|origActivity=|packageName=)(?:\\d+:)?" + q + "(?=[/:\\s\\}])");
-                  Matcher m = p1.matcher(d);
-                  if (m.find()) return m.group(1);
-
-                  // Fallback: am stack list
-                  String s = Sh.run("am stack list 2>/dev/null || dumpsys activity recents | grep -E 'Recent #|taskId='");
-                  Pattern p2 = Pattern.compile("taskId=(\\d+):\\s*" + q + "(?=[/\\s])");
-                  Matcher m2 = p2.matcher(s);
-                  if (m2.find()) return m2.group(1);
-
-                  return null;
-              }
-
-              static void open(final Context c, final String pkg) {
-                  final Intent li = c.getPackageManager().getLaunchIntentForPackage(pkg);
-                  if (li == null || li.getComponent() == null) {
-                      toastMain(c, "App not found");
-                      lastLog = "Launch failed: no launcher intent for " + pkg;
-                      return;
-                  }
-                  OPENED.add(pkg);
-                  final boolean wantFreeform = Prefs.getB(c, "ff", true);
-                  if (!wantFreeform) {
-                      openNormal(c, li);
-                      lastLog = "Opened fullscreen (freeform toggle OFF): " + pkg;
-                      return;
-                  }
-
-                  final int[] b = bounds(c);
-                  if (Sh.ready()) {
-                      final String comp = li.getComponent().flattenToShortString();
-                      Sh.async(new Runnable() {
-                          @Override
-                          public void run() {
-                              StringBuilder log = new StringBuilder();
-                              try {
-                                  if (!prepared) {
-                                      String flags = ensureFreeformFlags();
-                                      log.append("[flags]\n").append(flags).append("\n");
-                                  }
-
-                                  // Check if task already exists; try switching it to freeform first
-                                  String existingId = findTaskId(pkg);
-                                  if (existingId != null) {
-                                      log.append("Existing task #").append(existingId).append("\n");
-                                  }
-
-                                  // Launch with windowingMode 5 (freeform) + NEW_TASK flag
-                                  String startCmd = "am start --windowingMode 5 -f 0x10000000 -n " + comp;
-                                  String startOut = Sh.run(startCmd).trim();
-                                  log.append("[start] ").append(startOut).append("\n");
-
-                                  // Poll up to ~3.2s for Vivo Y16 / 4GB RAM cold start
-                                  String id = null;
-                                  for (int attempt = 0; attempt < 11; attempt++) {
-                                      try {
-                                          Thread.sleep(attempt == 0 ? 350 : 280);
-                                      } catch (InterruptedException ignored) {
-                                      }
-                                      id = findTaskId(pkg);
-                                      if (id != null) break;
-                                  }
-
-                                  if (id != null) {
-                                      String sp = b[0] + " " + b[1] + " " + b[2] + " " + b[3];
-                                      String cm = b[0] + "," + b[1] + "," + b[2] + "," + b[3];
-                                      // On Android 12+, explicitly try set-windowing-mode if supported, then resize
-                                      String wmOut = Sh.run("am task set-windowing-mode " + id + " 5 2>&1 || true").trim();
-                                      String rsOut = Sh.run("am task resize " + id + " " + sp + " 2>&1 || am task resize " + id + " " + cm + " 2>&1").trim();
-                                      log.append("[task #").append(id).append("]\n");
-                                      if (wmOut.length() > 0) log.append("mode: ").append(wmOut).append("\n");
-                                      if (rsOut.length() > 0) log.append("resize: ").append(rsOut).append("\n");
-                                      if (startOut.toLowerCase().contains("error") || rsOut.toLowerCase().contains("error")) {
-                                          toastMain(c, "Freeform limited by system - check Diagnostics in HaloFloat");
-                                      }
-                                  } else {
-                                      log.append("Task ID not found after launch.\n");
-                                      // Fallback to native intent if am start reported error
-                                      if (startOut.toLowerCase().contains("error") || startOut.toLowerCase().contains("exception")) {
-                                          toastMain(c, "Shizuku launch failed - trying fallback");
-                                          openNativeFreeform(c, li, b, log);
-                                      }
-                                  }
-                              } catch (Throwable t) {
-                                  log.append("Exception: ").append(t.getMessage());
-                                  toastMain(c, "Launch error: " + t.getClass().getSimpleName());
-                              }
-                              lastLog = log.toString().trim();
-                          }
-                      });
-                  } else {
-                      StringBuilder log = new StringBuilder("Shizuku not connected; tried native freeform.\n");
-                      openNativeFreeform(c, li, b, log);
-                      lastLog = log.toString().trim();
-                  }
-              }
-
-              static void openNativeFreeform(Context c, Intent li, int[] b, StringBuilder log) {
-                  li.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_MULTIPLE_TASK);
-                  try {
-                      ActivityOptions opts = ActivityOptions.makeBasic();
-                      opts.setLaunchBounds(new Rect(b[0], b[1], b[2], b[3]));
-                      try {
-                          Method m = ActivityOptions.class.getMethod("setLaunchWindowingMode", int.class);
-                          m.invoke(opts, 5); // WINDOWING_MODE_FREEFORM
-                          log.append("Applied ActivityOptions.setLaunchWindowingMode(5).\n");
-                      } catch (Throwable t) {
-                          log.append("setLaunchWindowingMode unavailable: ").append(t.getClass().getSimpleName()).append("\n");
-                      }
-                      c.startActivity(li, opts.toBundle());
-                      log.append("Native startActivity sent.");
-                  } catch (Throwable t) {
-                      log.append("Native freeform failed: ").append(t.getMessage()).append("\n");
-                      openNormal(c, li);
-                  }
-              }
-
-              static void openNormal(Context c, Intent li) {
-                  Intent normal = new Intent(li);
-                  normal.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                  try {
-                      c.startActivity(normal);
-                  } catch (Throwable t) {
-                      toastMain(c, "Cannot open app");
-                  }
-              }
-
-              static void closeAll(final Context c) {
-                  final String[] all = OPENED.toArray(new String[0]);
-                  if (all.length == 0) {
-                      toastMain(c, "No floating apps opened from HaloFloat");
-                      return;
-                  }
-                  if (!Sh.ready()) {
-                      toastMain(c, "Connect Shizuku to force-close apps");
-                      return;
-                  }
-                  OPENED.clear();
-                  Sh.async(new Runnable() {
-                      @Override
-                      public void run() {
-                          for (String p : all) {
-                              if (p != null && p.matches("[a-zA-Z0-9._]+")) {
-                                  Sh.run("am force-stop " + p);
-                              }
-                          }
-                          toastMain(c, "Closed " + all.length + " app(s)");
-                      }
-                  });
               }
           }
           EOF
@@ -1376,7 +2135,7 @@ jobs:
               List<String> sel;
               ListView lv;
               BaseAdapter ad;
-              TextView sAcc, sOv, sSh, sBat, bigBtn;
+              TextView sSh, sHost, sOv, sBat, bigBtn;
               final TextView[] sizeBtns = new TextView[3];
               final Handler h = new Handler(Looper.getMainLooper());
 
@@ -1386,6 +2145,7 @@ jobs:
                       runOnUiThread(new Runnable() {
                           @Override
                           public void run() {
+                              if (Sh.ready()) Sh.bind(MainActivity.this);
                               refresh();
                           }
                       });
@@ -1408,13 +2168,12 @@ jobs:
                       runOnUiThread(new Runnable() {
                           @Override
                           public void run() {
+                              if (Sh.ready()) Sh.bind(MainActivity.this);
                               refresh();
                           }
                       });
                   }
               };
-
-              // ---------- UI helpers (system fonts + real vector icons) ----------
 
               int dp(int v) {
                   return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
@@ -1596,17 +2355,13 @@ jobs:
               }
 
               void poke() {
-                  if (FloatA11y.inst != null) {
-                      FloatA11y.inst.reload();
-                  } else if (FloatService.running) {
+                  if (FloatService.running) {
                       try {
                           startForegroundService(new Intent(this, FloatService.class).setAction(FloatService.A_REFRESH));
                       } catch (Throwable ignored) {
                       }
                   }
               }
-
-              // ---------- lifecycle ----------
 
               @Override
               protected void onCreate(Bundle b) {
@@ -1615,11 +2370,22 @@ jobs:
                   getWindow().setNavigationBarColor(BG);
                   sel = Prefs.apps(this);
 
+                  Sh.setListener(new Sh.OnHostListener() {
+                      @Override
+                      public void onChanged(boolean connected) {
+                          runOnUiThread(new Runnable() {
+                              @Override
+                              public void run() {
+                                  refresh();
+                              }
+                          });
+                      }
+                  });
+
                   LinearLayout hd = new LinearLayout(this);
                   hd.setOrientation(LinearLayout.VERTICAL);
                   hd.setPadding(0, dp(20), 0, dp(8));
 
-                  // Top brand header
                   LinearLayout top = new LinearLayout(this);
                   top.setGravity(Gravity.CENTER_VERTICAL);
                   top.setPadding(dp(18), dp(6), dp(18), dp(10));
@@ -1631,33 +2397,44 @@ jobs:
                   LinearLayout titles = new LinearLayout(this);
                   titles.setOrientation(LinearLayout.VERTICAL);
                   titles.addView(tv("HaloFloat", 26, TXT, true));
-                  titles.addView(tv("Floating windows  •  Android 12+ & Vivo ready", 12, SUB, false));
+                  titles.addView(tv("Shizuku VirtualDisplay  •  No Accessibility needed", 12, SUB, false));
                   top.addView(titles);
                   hd.addView(top);
 
-                  // Permissions card
+                  // Shizuku-only setup card
                   LinearLayout c1 = card();
-                  c1.addView(tv("SETUP & PERMISSIONS", 11, SUB, true));
-                  sAcc = tv("", 12, SUB, false);
-                  sOv = tv("", 12, SUB, false);
+                  c1.addView(tv("SHIZUKU SETUP", 11, SUB, true));
                   sSh = tv("", 12, SUB, false);
+                  sHost = tv("", 12, SUB, false);
+                  sOv = tv("", 12, SUB, false);
                   sBat = tv("", 12, SUB, false);
-                  c1.addView(statusRow(R.drawable.ic_accessibility, "Accessibility", sAcc, "Turn on", new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
-                          enableA11y();
-                      }
-                  }));
-                  c1.addView(statusRow(R.drawable.ic_layers, "Overlay permission", sOv, "Grant", new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
-                          grantOverlay();
-                      }
-                  }));
                   c1.addView(statusRow(R.drawable.ic_bolt, "Shizuku", sSh, "Connect", new View.OnClickListener() {
                       @Override
                       public void onClick(View v) {
                           connectShizuku();
+                      }
+                  }));
+                  c1.addView(statusRow(R.drawable.ic_layers, "VirtualDisplay engine", sHost, "Bind", new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          if (!Sh.ready()) {
+                              toast("Connect Shizuku first");
+                          } else {
+                              Sh.bind(MainActivity.this);
+                              toast("Connecting VirtualDisplay engine...");
+                              h.postDelayed(new Runnable() {
+                                  @Override
+                                  public void run() {
+                                      refresh();
+                                  }
+                              }, 600);
+                          }
+                      }
+                  }));
+                  c1.addView(statusRow(R.drawable.ic_fullscreen, "Overlay permission", sOv, "Grant", new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          grantOverlay();
                       }
                   }));
                   c1.addView(statusRow(R.drawable.ic_battery, "Battery unrestricted", sBat, "Allow", new View.OnClickListener() {
@@ -1668,7 +2445,6 @@ jobs:
                   }));
                   hd.addView(c1);
 
-                  // Main action button
                   bigBtn = tv("", 16, Color.WHITE, true);
                   bigBtn.setGravity(Gravity.CENTER);
                   bigBtn.setPadding(0, dp(15), 0, dp(15));
@@ -1683,21 +2459,14 @@ jobs:
                   bl.setMargins(dp(14), dp(8), dp(14), dp(6));
                   hd.addView(bigBtn, bl);
 
-                  // Settings card
                   LinearLayout c2 = card();
                   c2.addView(tv("FLOATING SETTINGS", 11, SUB, true));
-                  c2.addView(switchRow("Freeform floating windows",
-                          "Open apps in resizable windows (mode 5)", "ff", true));
-                  c2.addView(switchRow("Keep awake (screen off)",
-                          "Optional CPU wake lock (uses extra battery)", "awake", false));
-                  c2.addView(switchRow("Start on boot",
-                          "Requires Overlay permission", "boot", false));
+                  c2.addView(switchRow("Start on boot", "Starts the bubble automatically after reboot", "boot", false));
                   c2.addView(sizeRow());
                   c2.addView(seekRow("Bubble size", "bubble", 38, 78, 52));
                   c2.addView(seekRow("Idle opacity %", "fade", 25, 100, 60));
                   hd.addView(c2);
 
-                  // Vivo Y16 / Freeform Fix card
                   LinearLayout c3 = card();
                   LinearLayout c3h = new LinearLayout(this);
                   c3h.setGravity(Gravity.CENTER_VERTICAL);
@@ -1707,21 +2476,17 @@ jobs:
                   LinearLayout.LayoutParams shp = new LinearLayout.LayoutParams(dp(16), dp(16));
                   shp.rightMargin = dp(6);
                   c3h.addView(shIv, shp);
-                  c3h.addView(tv("FREEFORM FIX & VIVO Y16 TIPS", 11, SUB, true));
+                  c3h.addView(tv("VIVO Y16 PROTECTION & LOGS", 11, SUB, true));
                   c3.addView(c3h);
 
-                  TextView tip = tv(
-                          "1. After turning ON Freeform in Developer Options, restart your phone once.\n"
-                          + "2. Turn ON Shizuku (Wireless debugging) then tap 'Fix freeform flags' below.\n"
-                          + "3. Vivo Y16: i Manager > App manager > Autostart > HaloFloat ON.\n"
-                          + "4. Settings > Battery > Background power consumption > HaloFloat > High background power.\n"
-                          + "5. Lock HaloFloat in Recent apps so Funtouch OS 12 doesn't kill it.", 12, SUB, false);
-                  addTo(c3, tip, 8);
+                  addTo(c3, tv(
+                          "Uses a real VirtualDisplay via Shizuku — does NOT rely on Vivo's blocked freeform mode.\n"
+                          + "Tip: Lock HaloFloat and Shizuku in Recent apps, and turn ON Autostart in i Manager.", 12, SUB, false), 8);
 
-                  addTo(c3, pill("Fix freeform flags & protect (Shizuku)", ACC, Color.WHITE, new View.OnClickListener() {
+                  addTo(c3, pill("Protect app via Shizuku", ACC, Color.WHITE, new View.OnClickListener() {
                       @Override
                       public void onClick(View v) {
-                          protectAndFixFreeform();
+                          protectApp();
                       }
                   }), 10);
 
@@ -1731,7 +2496,7 @@ jobs:
                       @Override
                       public void onClick(View v) {
                           new AlertDialog.Builder(MainActivity.this)
-                                  .setTitle("Freeform Diagnostics")
+                                  .setTitle("VirtualDisplay Diagnostics")
                                   .setMessage(Launcher.lastLog)
                                   .setPositiveButton("OK", null)
                                   .show();
@@ -1751,7 +2516,6 @@ jobs:
                   addTo(c3, row2, 8);
                   hd.addView(c3);
 
-                  // Apps selector header with real search icon
                   TextView lab = tv("APPS IN FLOATING MENU", 11, SUB, true);
                   lab.setPadding(dp(18), dp(14), dp(18), dp(6));
                   hd.addView(lab);
@@ -1886,10 +2650,9 @@ jobs:
               @Override
               protected void onResume() {
                   super.onResume();
+                  if (Sh.ready()) Sh.bind(this);
                   refresh();
               }
-
-              // ---------- apps list ----------
 
               void loadApps() {
                   new Thread(new Runnable() {
@@ -1940,28 +2703,25 @@ jobs:
                   ad.notifyDataSetChanged();
               }
 
-              // ---------- actions ----------
-
               void refresh() {
-                  boolean ov = Settings.canDrawOverlays(this);
-                  st(sOv, ov, "Allowed", "Not allowed");
                   boolean run = Sh.running();
                   boolean ok = Sh.ready();
-                  sSh.setText(ok ? "Connected (freeform ready)" : (run ? "Running - tap Connect to allow" : "Not running - open Shizuku"));
+                  sSh.setText(ok ? "Connected" : (run ? "Running - tap Connect to allow" : "Not running - open Shizuku"));
                   sSh.setTextColor(ok ? OK : (run ? WARN : BAD));
+
+                  boolean hr = Sh.hostReady();
+                  sHost.setText(hr ? "Ready (VirtualDisplay active)" : (ok ? "Tap Bind to connect host" : "Waiting for Shizuku"));
+                  sHost.setTextColor(hr ? OK : (ok ? WARN : BAD));
+
+                  boolean ov = Settings.canDrawOverlays(this);
+                  st(sOv, ov, "Allowed", "Not allowed");
+
                   PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
                   boolean batOk = pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
                   st(sBat, batOk, "Unrestricted", "Restricted");
-                  FloatA11y a = FloatA11y.inst;
-                  st(sAcc, a != null, "ON - recommended mode active", "OFF - turn on HaloFloat in Accessibility");
-                  boolean r;
-                  if (a != null) {
-                      r = a.bubbleShown();
-                      bigBtn.setText(r ? "Hide floating bubble" : "Show floating bubble");
-                  } else {
-                      r = FloatService.running;
-                      bigBtn.setText(r ? "Stop floating bubble" : "Start floating bubble");
-                  }
+
+                  boolean r = FloatService.running;
+                  bigBtn.setText(r ? "Stop floating bubble" : "Start floating bubble");
                   bigBtn.setBackground(rr(r ? BAD : ACC, 16));
               }
 
@@ -2011,7 +2771,8 @@ jobs:
                           toast("Shizuku error: " + t.getClass().getSimpleName());
                       }
                   } else {
-                      toast("Shizuku is connected");
+                      Sh.bind(this);
+                      toast("Shizuku connected");
                   }
               }
 
@@ -2040,7 +2801,7 @@ jobs:
                   }
               }
 
-              void protectAndFixFreeform() {
+              void protectApp() {
                   if (!Sh.ready()) {
                       toast("Connect Shizuku first");
                       return;
@@ -2060,83 +2821,32 @@ jobs:
                   Sh.async(new Runnable() {
                       @Override
                       public void run() {
-                          String protectOut = Sh.run(cmd.toString()).trim();
-                          String ffOut = Launcher.ensureFreeformFlags();
-                          final String report = "Freeform flags:\n" + ffOut
-                                  + (protectOut.length() > 0 ? "\n\nOutput:\n" + protectOut : "\n\nApp background protection applied.");
+                          String out = Sh.run(cmd.toString()).trim();
+                          final String report = out.isEmpty() ? "Protection applied! Lock HaloFloat & Shizuku in Recents." : out;
                           Launcher.lastLog = report;
                           runOnUiThread(new Runnable() {
                               @Override
                               public void run() {
                                   refresh();
-                                  new AlertDialog.Builder(MainActivity.this)
-                                          .setTitle("Done")
-                                          .setMessage(report)
-                                          .setPositiveButton("OK", null)
-                                          .show();
+                                  toast("Protected!");
                               }
                           });
                       }
                   });
               }
 
-              void enableA11y() {
-                  if (FloatA11y.inst != null) {
-                      toast("Accessibility is already ON");
-                      return;
-                  }
-                  if (Sh.ready()) {
-                      Sh.async(new Runnable() {
-                          @Override
-                          public void run() {
-                              String me = getPackageName() + "/" + FloatA11y.class.getName();
-                              String cur = Sh.run("settings get secure enabled_accessibility_services").trim();
-                              if (!cur.contains(me)) {
-                                  String nv = (cur.length() == 0 || cur.equals("null")) ? me : cur + ":" + me;
-                                  Sh.run("settings put secure enabled_accessibility_services '" + nv
-                                          + "'; settings put secure accessibility_enabled 1");
-                              }
-                              try {
-                                  Thread.sleep(1000);
-                              } catch (Exception ignored) {
-                              }
-                              runOnUiThread(new Runnable() {
-                                  @Override
-                                  public void run() {
-                                      refresh();
-                                      if (FloatA11y.inst == null) openA11ySettings();
-                                  }
-                              });
-                          }
-                      });
-                  } else {
-                      openA11ySettings();
-                  }
-              }
-
-              void openA11ySettings() {
-                  toast("Find HaloFloat and turn it ON");
-                  startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
-              }
-
               void toggleService() {
-                  FloatA11y a = FloatA11y.inst;
-                  if (a != null) {
-                      a.setHidden(a.bubbleShown());
-                      h.postDelayed(new Runnable() {
-                          @Override
-                          public void run() {
-                              refresh();
-                          }
-                      }, 300);
-                      return;
-                  }
                   if (FloatService.running) {
                       stopService(new Intent(this, FloatService.class));
                   } else {
                       if (!Settings.canDrawOverlays(this)) {
-                          toast("Allow overlay permission first");
+                          toast("Grant Overlay permission first");
                           grantOverlay();
+                          return;
+                      }
+                      if (!Sh.ready()) {
+                          toast("Connect Shizuku first");
+                          connectShizuku();
                           return;
                       }
                       if (Build.VERSION.SDK_INT >= 33
@@ -2144,6 +2854,7 @@ jobs:
                               != PackageManager.PERMISSION_GRANTED) {
                           requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1);
                       }
+                      Sh.bind(this);
                       try {
                           startForegroundService(new Intent(this, FloatService.class));
                       } catch (Throwable t) {
@@ -2200,84 +2911,6 @@ jobs:
           }
           EOF
 
-          cat > app/src/main/java/com/halofloat/app/Sh.java <<'EOF'
-          package com.halofloat.app;
-
-          import android.content.pm.PackageManager;
-          import java.io.ByteArrayOutputStream;
-          import java.io.InputStream;
-          import java.lang.reflect.Method;
-          import java.util.concurrent.ExecutorService;
-          import java.util.concurrent.Executors;
-          import rikka.shizuku.Shizuku;
-
-          /** Runs shell commands (as the "shell" user) through Shizuku with safe cleanup. */
-          public class Sh {
-              static final ExecutorService EX = Executors.newCachedThreadPool();
-
-              static boolean running() {
-                  try {
-                      return Shizuku.pingBinder();
-                  } catch (Throwable t) {
-                      return false;
-                  }
-              }
-
-              static boolean ready() {
-                  try {
-                      return Shizuku.pingBinder()
-                              && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED;
-                  } catch (Throwable t) {
-                      return false;
-                  }
-              }
-
-              static void async(Runnable r) {
-                  EX.execute(r);
-              }
-
-              /** Blocking. Never call on the main thread. */
-              static String run(String cmd) {
-                  if (!ready()) return "";
-                  Process p = null;
-                  InputStream in = null;
-                  try {
-                      Method m = Shizuku.class.getDeclaredMethod(
-                              "newProcess", String[].class, String[].class, String.class);
-                      m.setAccessible(true);
-                      Object[] args = new Object[]{new String[]{"sh", "-c", "(" + cmd + ") 2>&1"}, null, null};
-                      p = (Process) m.invoke(null, args);
-                      if (p == null) return "";
-                      in = p.getInputStream();
-                      ByteArrayOutputStream bo = new ByteArrayOutputStream();
-                      byte[] buf = new byte[8192];
-                      int n;
-                      while ((n = in.read(buf)) != -1) bo.write(buf, 0, n);
-                      try {
-                          p.waitFor();
-                      } catch (InterruptedException ignored) {
-                      }
-                      return bo.toString("UTF-8");
-                  } catch (Throwable t) {
-                      return "ERR: " + t.getClass().getSimpleName() + ": " + t.getMessage();
-                  } finally {
-                      if (in != null) {
-                          try {
-                              in.close();
-                          } catch (Throwable ignored) {
-                          }
-                      }
-                      if (p != null) {
-                          try {
-                              p.destroy();
-                          } catch (Throwable ignored) {
-                          }
-                      }
-                  }
-              }
-          }
-          EOF
-
           mkdir -p app/src/main/res/mipmap-anydpi-v26
           cat > app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
@@ -2299,69 +2932,42 @@ jobs:
           cat > app/src/main/res/drawable/ic_launcher_bg.xml <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <vector xmlns:android="http://schemas.android.com/apk/res/android"
-              android:width="108dp"
-              android:height="108dp"
-              android:viewportWidth="108"
-              android:viewportHeight="108">
-              <path
-                  android:fillColor="#0F172A"
-                  android:pathData="M0,0h108v108h-108z" />
-              <path
-                  android:fillColor="#2563EB"
-                  android:pathData="M54,54m-42,0a42,42 0,1 1,84 0a42,42 0,1 1,-84 0" />
+              android:width="108dp" android:height="108dp"
+              android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#0F172A" android:pathData="M0,0h108v108h-108z" />
+              <path android:fillColor="#2563EB" android:pathData="M54,54m-42,0a42,42 0,1 1,84 0a42,42 0,1 1,-84 0" />
           </vector>
           EOF
 
           cat > app/src/main/res/drawable/ic_launcher_fg.xml <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <vector xmlns:android="http://schemas.android.com/apk/res/android"
-              android:width="108dp"
-              android:height="108dp"
-              android:viewportWidth="108"
-              android:viewportHeight="108">
-              <path
-                  android:fillColor="#66FFFFFF"
-                  android:pathData="M34,34h26a6,6 0,0 1,6 6v26a6,6 0,0 1,-6 6h-26a6,6 0,0 1,-6 -6v-26a6,6 0,0 1,6 -6z" />
-              <path
-                  android:fillColor="#FFFFFF"
-                  android:pathData="M46,44h28a6,6 0,0 1,6 6v24a6,6 0,0 1,-6 6h-28a6,6 0,0 1,-6 -6v-24a6,6 0,0 1,6 -6z" />
-              <path
-                  android:fillColor="#2563EB"
-                  android:pathData="M46,50h28v5h-28z" />
+              android:width="108dp" android:height="108dp"
+              android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#66FFFFFF" android:pathData="M34,34h26a6,6 0,0 1,6 6v26a6,6 0,0 1,-6 6h-26a6,6 0,0 1,-6 -6v-26a6,6 0,0 1,6 -6z" />
+              <path android:fillColor="#FFFFFF" android:pathData="M46,44h28a6,6 0,0 1,6 6v24a6,6 0,0 1,-6 6h-28a6,6 0,0 1,-6 -6v-24a6,6 0,0 1,6 -6z" />
+              <path android:fillColor="#2563EB" android:pathData="M46,50h28v5h-28z" />
           </vector>
           EOF
 
           cat > app/src/main/res/drawable/ic_launcher.xml <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <vector xmlns:android="http://schemas.android.com/apk/res/android"
-              android:width="108dp"
-              android:height="108dp"
-              android:viewportWidth="108"
-              android:viewportHeight="108">
-              <path
-                  android:fillColor="#1D4ED8"
-                  android:pathData="M0,0h108v108h-108z" />
-              <path
-                  android:fillColor="#88FFFFFF"
-                  android:pathData="M30,30h30a8,8 0,0 1,8 8v30a8,8 0,0 1,-8 8h-30a8,8 0,0 1,-8 -8v-30a8,8 0,0 1,8 -8z" />
-              <path
-                  android:fillColor="#FFFFFF"
-                  android:pathData="M46,44h32a8,8 0,0 1,8 8v26a8,8 0,0 1,-8 8h-32a8,8 0,0 1,-8 -8v-26a8,8 0,0 1,8 -8z" />
-              <path
-                  android:fillColor="#2563EB"
-                  android:pathData="M45,51h34v6h-34z" />
+              android:width="108dp" android:height="108dp"
+              android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#1D4ED8" android:pathData="M0,0h108v108h-108z" />
+              <path android:fillColor="#88FFFFFF" android:pathData="M30,30h30a8,8 0,0 1,8 8v30a8,8 0,0 1,-8 8h-30a8,8 0,0 1,-8 -8v-30a8,8 0,0 1,8 -8z" />
+              <path android:fillColor="#FFFFFF" android:pathData="M46,44h32a8,8 0,0 1,8 8v26a8,8 0,0 1,-8 8h-32a8,8 0,0 1,-8 -8v-26a8,8 0,0 1,8 -8z" />
+              <path android:fillColor="#2563EB" android:pathData="M45,51h34v6h-34z" />
           </vector>
           EOF
 
           cat > app/src/main/res/drawable/ic_stat.xml <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <vector xmlns:android="http://schemas.android.com/apk/res/android"
-              android:width="24dp"
-              android:height="24dp"
-              android:viewportWidth="24"
-              android:viewportHeight="24">
-              <path
-                  android:fillColor="#FFFFFF"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FFFFFF"
                   android:pathData="M4,5h11a2,2 0,0 1,2 2v1h-2V7H4v9h4v2H4a2,2 0,0 1,-2 -2V7a2,2 0,0 1,2 -2zM10,10h10a2,2 0,0 1,2 2v7a2,2 0,0 1,-2 2H10a2,2 0,0 1,-2 -2v-7a2,2 0,0 1,2 -2zm0,3v6h10v-6H10z" />
           </vector>
           EOF
@@ -2371,8 +2977,7 @@ jobs:
           <vector xmlns:android="http://schemas.android.com/apk/res/android"
               android:width="24dp" android:height="24dp"
               android:viewportWidth="24" android:viewportHeight="24">
-              <path android:fillColor="#FFFFFF"
-                  android:pathData="M10,20v-6h4v6h5v-8h3L12,3 2,12h3v8z" />
+              <path android:fillColor="#FFFFFF" android:pathData="M10,20v-6h4v6h5v-8h3L12,3 2,12h3v8z" />
           </vector>
           EOF
 
@@ -2381,8 +2986,7 @@ jobs:
           <vector xmlns:android="http://schemas.android.com/apk/res/android"
               android:width="24dp" android:height="24dp"
               android:viewportWidth="24" android:viewportHeight="24">
-              <path android:fillColor="#FFFFFF"
-                  android:pathData="M20,11H7.83l5.59,-5.59L12,4l-8,8 8,8 1.41,-1.41L7.83,13H20v-2z" />
+              <path android:fillColor="#FFFFFF" android:pathData="M20,11H7.83l5.59,-5.59L12,4l-8,8 8,8 1.41,-1.41L7.83,13H20v-2z" />
           </vector>
           EOF
 
@@ -2391,8 +2995,7 @@ jobs:
           <vector xmlns:android="http://schemas.android.com/apk/res/android"
               android:width="24dp" android:height="24dp"
               android:viewportWidth="24" android:viewportHeight="24">
-              <path android:fillColor="#FFFFFF"
-                  android:pathData="M5,5h14v14H5V5zm2,2v10h10V7H7z" />
+              <path android:fillColor="#FFFFFF" android:pathData="M5,5h14v14H5V5zm2,2v10h10V7H7z" />
           </vector>
           EOF
 
@@ -2401,8 +3004,7 @@ jobs:
           <vector xmlns:android="http://schemas.android.com/apk/res/android"
               android:width="24dp" android:height="24dp"
               android:viewportWidth="24" android:viewportHeight="24">
-              <path android:fillColor="#FFFFFF"
-                  android:pathData="M17,15h2V7c0,-1.1 -0.9,-2 -2,-2H9v2h8v8zM7,17V1H5v4H1v2h4v10c0,1.1 0.9,2 2,2h10v4h2v-4h4v-2H7z" />
+              <path android:fillColor="#FFFFFF" android:pathData="M17,15h2V7c0,-1.1 -0.9,-2 -2,-2H9v2h8v8zM7,17V1H5v4H1v2h4v10c0,1.1 0.9,2 2,2h10v4h2v-4h4v-2H7z" />
           </vector>
           EOF
 
@@ -2411,8 +3013,7 @@ jobs:
           <vector xmlns:android="http://schemas.android.com/apk/res/android"
               android:width="24dp" android:height="24dp"
               android:viewportWidth="24" android:viewportHeight="24">
-              <path android:fillColor="#FFFFFF"
-                  android:pathData="M12,22c1.1,0 2,-0.9 2,-2h-4c0,1.1 0.89,2 2,2zm6,-6v-5c0,-3.07 -1.64,-5.64 -4.5,-6.32V4c0,-0.83 -0.67,-1.5 -1.5,-1.5s-1.5,0.67 -1.5,1.5v0.68C7.63,5.36 6,7.92 6,11v5l-2,2v1h16v-1l-2,-2z" />
+              <path android:fillColor="#FFFFFF" android:pathData="M12,22c1.1,0 2,-0.9 2,-2h-4c0,1.1 0.89,2 2,2zm6,-6v-5c0,-3.07 -1.64,-5.64 -4.5,-6.32V4c0,-0.83 -0.67,-1.5 -1.5,-1.5s-1.5,0.67 -1.5,1.5v0.68C7.63,5.36 6,7.92 6,11v5l-2,2v1h16v-1l-2,-2z" />
           </vector>
           EOF
 
@@ -2421,8 +3022,7 @@ jobs:
           <vector xmlns:android="http://schemas.android.com/apk/res/android"
               android:width="24dp" android:height="24dp"
               android:viewportWidth="24" android:viewportHeight="24">
-              <path android:fillColor="#FFFFFF"
-                  android:pathData="M3,17v2h6v-2H3zM3,5v2h10V5H3zm10,16v-2h8v-2h-8v-2h-2v6h2zM7,9v2H3v2h4v2h2V9H7zm14,4v-2H11v2h10zm-6,-4h2V7h4V5h-4V3h-2v6z" />
+              <path android:fillColor="#FFFFFF" android:pathData="M3,17v2h6v-2H3zM3,5v2h10V5H3zm10,16v-2h8v-2h-8v-2h-2v6h2zM7,9v2H3v2h4v2h2V9H7zm14,4v-2H11v2h10zm-6,-4h2V7h4V5h-4V3h-2v6z" />
           </vector>
           EOF
 
@@ -2431,8 +3031,7 @@ jobs:
           <vector xmlns:android="http://schemas.android.com/apk/res/android"
               android:width="24dp" android:height="24dp"
               android:viewportWidth="24" android:viewportHeight="24">
-              <path android:fillColor="#FFFFFF"
-                  android:pathData="M18,8h-1V6c0,-2.76 -2.24,-5 -5,-5S7,3.24 7,6v2H6c-1.1,0 -2,0.9 -2,2v10c0,1.1 0.9,2 2,2h12c1.1,0 2,-0.9 2,-2V10c0,-1.1 -0.9,-2 -2,-2zm-6,9c-1.1,0 -2,-0.9 -2,-2s0.9,-2 2,-2 2,0.9 2,2 -0.9,2 -2,2zm3.1,-9H8.9V6c0,-1.71 1.39,-3.1 3.1,-3.1 1.71,0 3.1,1.39 3.1,3.1v2z" />
+              <path android:fillColor="#FFFFFF" android:pathData="M18,8h-1V6c0,-2.76 -2.24,-5 -5,-5S7,3.24 7,6v2H6c-1.1,0 -2,0.9 -2,2v10c0,1.1 0.9,2 2,2h12c1.1,0 2,-0.9 2,-2V10c0,-1.1 -0.9,-2 -2,-2zm-6,9c-1.1,0 -2,-0.9 -2,-2s0.9,-2 2,-2 2,0.9 2,2 -0.9,2 -2,2zm3.1,-9H8.9V6c0,-1.71 1.39,-3.1 3.1,-3.1 1.71,0 3.1,1.39 3.1,3.1v2z" />
           </vector>
           EOF
 
@@ -2441,8 +3040,7 @@ jobs:
           <vector xmlns:android="http://schemas.android.com/apk/res/android"
               android:width="24dp" android:height="24dp"
               android:viewportWidth="24" android:viewportHeight="24">
-              <path android:fillColor="#FFFFFF"
-                  android:pathData="M18.5,12c0,-1.77 -1.02,-3.29 -2.5,-4.03v8.05c1.48,-0.73 2.5,-2.25 2.5,-4.02zM5,9v6h4l5,5V4L9,9H5z" />
+              <path android:fillColor="#FFFFFF" android:pathData="M18.5,12c0,-1.77 -1.02,-3.29 -2.5,-4.03v8.05c1.48,-0.73 2.5,-2.25 2.5,-4.02zM5,9v6h4l5,5V4L9,9H5z" />
           </vector>
           EOF
 
@@ -2451,8 +3049,7 @@ jobs:
           <vector xmlns:android="http://schemas.android.com/apk/res/android"
               android:width="24dp" android:height="24dp"
               android:viewportWidth="24" android:viewportHeight="24">
-              <path android:fillColor="#FFFFFF"
-                  android:pathData="M3,9v6h4l5,5V4L7,9H3zm13.5,3c0,-1.77 -1.02,-3.29 -2.5,-4.03v8.05c1.48,-0.73 2.5,-2.25 2.5,-4.02zM14,3.23v2.06c2.89,0.86 5,3.54 5,6.71s-2.11,5.85 -5,6.71v2.06c4.01,-0.91 7,-4.49 7,-8.77s-2.99,-7.86 -7,-8.77z" />
+              <path android:fillColor="#FFFFFF" android:pathData="M3,9v6h4l5,5V4L7,9H3zm13.5,3c0,-1.77 -1.02,-3.29 -2.5,-4.03v8.05c1.48,-0.73 2.5,-2.25 2.5,-4.02zM14,3.23v2.06c2.89,0.86 5,3.54 5,6.71s-2.11,5.85 -5,6.71v2.06c4.01,-0.91 7,-4.49 7,-8.77s-2.99,-7.86 -7,-8.77z" />
           </vector>
           EOF
 
@@ -2461,8 +3058,7 @@ jobs:
           <vector xmlns:android="http://schemas.android.com/apk/res/android"
               android:width="24dp" android:height="24dp"
               android:viewportWidth="24" android:viewportHeight="24">
-              <path android:fillColor="#FFFFFF"
-                  android:pathData="M19.14,12.94c0.04,-0.3 0.06,-0.61 0.06,-0.94 0,-0.32 -0.02,-0.64 -0.07,-0.94l2.03,-1.58c0.18,-0.14 0.23,-0.41 0.12,-0.61l-1.92,-3.32c-0.12,-0.22 -0.37,-0.29 -0.59,-0.22l-2.39,0.96c-0.5,-0.38 -1.03,-0.7 -1.62,-0.94L14.4,2.81c-0.04,-0.24 -0.24,-0.41 -0.48,-0.41h-3.84c-0.24,0 -0.43,0.17 -0.47,0.41L9.25,5.35C8.66,5.59 8.12,5.92 7.63,6.29L5.24,5.33c-0.22,-0.08 -0.47,0 -0.59,0.22L2.74,8.87C2.62,9.08 2.66,9.34 2.86,9.48l2.03,1.58C4.84,11.36 4.8,11.69 4.8,12s0.02,0.64 0.07,0.94l-2.03,1.58c-0.18,0.14 -0.23,0.41 -0.12,0.61l1.92,3.32c0.12,0.22 0.37,0.29 0.59,0.22l2.39,-0.96c0.5,0.38 1.03,0.7 1.62,0.94l0.36,2.54c0.05,0.24 0.24,0.41 0.48,0.41h3.84c0.24,0 0.44,-0.17 0.47,-0.41l0.36,-2.54c0.59,-0.24 1.13,-0.56 1.62,-0.94l2.39,0.96c0.22,0.08 0.47,0 0.59,-0.22l1.92,-3.32c0.12,-0.22 0.07,-0.47 -0.12,-0.61l-2.01,-1.58zM12,15.6c-1.98,0 -3.6,-1.62 -3.6,-3.6s1.62,-3.6 3.6,-3.6 3.6,1.62 3.6,3.6 -1.62,3.6 -3.6,3.6z" />
+              <path android:fillColor="#FFFFFF" android:pathData="M19.14,12.94c0.04,-0.3 0.06,-0.61 0.06,-0.94 0,-0.32 -0.02,-0.64 -0.07,-0.94l2.03,-1.58c0.18,-0.14 0.23,-0.41 0.12,-0.61l-1.92,-3.32c-0.12,-0.22 -0.37,-0.29 -0.59,-0.22l-2.39,0.96c-0.5,-0.38 -1.03,-0.7 -1.62,-0.94L14.4,2.81c-0.04,-0.24 -0.24,-0.41 -0.48,-0.41h-3.84c-0.24,0 -0.43,0.17 -0.47,0.41L9.25,5.35C8.66,5.59 8.12,5.92 7.63,6.29L5.24,5.33c-0.22,-0.08 -0.47,0 -0.59,0.22L2.74,8.87C2.62,9.08 2.66,9.34 2.86,9.48l2.03,1.58C4.84,11.36 4.8,11.69 4.8,12s0.02,0.64 0.07,0.94l-2.03,1.58c-0.18,0.14 -0.23,0.41 -0.12,0.61l1.92,3.32c0.12,0.22 0.37,0.29 0.59,0.22l2.39,-0.96c0.5,0.38 1.03,0.7 1.62,0.94l0.36,2.54c0.05,0.24 0.24,0.41 0.48,0.41h3.84c0.24,0 0.44,-0.17 0.47,-0.41l0.36,-2.54c0.59,-0.24 1.13,-0.56 1.62,-0.94l2.39,0.96c0.22,0.08 0.47,0 0.59,-0.22l1.92,-3.32c0.12,-0.22 0.07,-0.47 -0.12,-0.61l-2.01,-1.58zM12,15.6c-1.98,0 -3.6,-1.62 -3.6,-3.6s1.62,-3.6 3.6,-3.6 3.6,1.62 3.6,3.6 -1.62,3.6 -3.6,3.6z" />
           </vector>
           EOF
 
@@ -2471,8 +3067,34 @@ jobs:
           <vector xmlns:android="http://schemas.android.com/apk/res/android"
               android:width="24dp" android:height="24dp"
               android:viewportWidth="24" android:viewportHeight="24">
-              <path android:fillColor="#FFFFFF"
-                  android:pathData="M19,6.41L17.59,5 12,10.59 6.41,5 5,6.41 10.59,12 5,17.59 6.41,19 12,13.41 17.59,19 19,17.59 13.41,12z" />
+              <path android:fillColor="#FFFFFF" android:pathData="M19,6.41L17.59,5 12,10.59 6.41,5 5,6.41 10.59,12 5,17.59 6.41,19 12,13.41 17.59,19 19,17.59 13.41,12z" />
+          </vector>
+          EOF
+
+          cat > app/src/main/res/drawable/ic_minimize.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FFFFFF" android:pathData="M6,19h12v2H6z" />
+          </vector>
+          EOF
+
+          cat > app/src/main/res/drawable/ic_fullscreen.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FFFFFF" android:pathData="M7,14H5v5h5v-2H7v-3zm-2,-4h2V7h3V5H5v5zm12,7h-3v2h5v-5h-2v3zM14,5v2h3v3h2V5h-5z" />
+          </vector>
+          EOF
+
+          cat > app/src/main/res/drawable/ic_resize.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FFFFFF" android:pathData="M22,22h-2v-2h2v2zm0,-4h-2v-2h2v2zm-4,4h-2v-2h2v2zm0,-4h-2v-2h2v2zm-4,4h-2v-2h2v2zm8,-8h-2v-2h2v2z" />
           </vector>
           EOF
 
@@ -2481,8 +3103,7 @@ jobs:
           <vector xmlns:android="http://schemas.android.com/apk/res/android"
               android:width="24dp" android:height="24dp"
               android:viewportWidth="24" android:viewportHeight="24">
-              <path android:fillColor="#FFFFFF"
-                  android:pathData="M15.5,14h-0.79l-0.28,-0.27C15.41,12.59 16,11.11 16,9.5 16,5.91 13.09,3 9.5,3S3,5.91 3,9.5 5.91,16 9.5,16c1.61,0 3.09,-0.59 4.23,-1.57l0.27,0.28v0.79l5,4.99L20.49,19l-4.99,-5zm-6,0C7.01,14 5,11.99 5,9.5S7.01,5 9.5,5 14,7.01 14,9.5 11.99,14 9.5,14z" />
+              <path android:fillColor="#FFFFFF" android:pathData="M15.5,14h-0.79l-0.28,-0.27C15.41,12.59 16,11.11 16,9.5 16,5.91 13.09,3 9.5,3S3,5.91 3,9.5 5.91,16 9.5,16c1.61,0 3.09,-0.59 4.23,-1.57l0.27,0.28v0.79l5,4.99L20.49,19l-4.99,-5zm-6,0C7.01,14 5,11.99 5,9.5S7.01,5 9.5,5 14,7.01 14,9.5 11.99,14 9.5,14z" />
           </vector>
           EOF
 
@@ -2491,8 +3112,7 @@ jobs:
           <vector xmlns:android="http://schemas.android.com/apk/res/android"
               android:width="24dp" android:height="24dp"
               android:viewportWidth="24" android:viewportHeight="24">
-              <path android:fillColor="#FFFFFF"
-                  android:pathData="M12,1L3,5v6c0,5.55 3.84,10.74 9,12 5.16,-1.26 9,-6.45 9,-12V5l-9,-4zm-2,16l-4,-4 1.41,-1.41L10,14.17l6.59,-6.59L18,9l-8,8z" />
+              <path android:fillColor="#FFFFFF" android:pathData="M12,1L3,5v6c0,5.55 3.84,10.74 9,12 5.16,-1.26 9,-6.45 9,-12V5l-9,-4zm-2,16l-4,-4 1.41,-1.41L10,14.17l6.59,-6.59L18,9l-8,8z" />
           </vector>
           EOF
 
@@ -2501,18 +3121,7 @@ jobs:
           <vector xmlns:android="http://schemas.android.com/apk/res/android"
               android:width="24dp" android:height="24dp"
               android:viewportWidth="24" android:viewportHeight="24">
-              <path android:fillColor="#FFFFFF"
-                  android:pathData="M11.99,18.54l-7.37,-5.73L3,14.07l9,7 9,-7 -1.63,-1.27 -7.38,5.74zM12,16l7.36,-5.73L21,9l-9,-7 -9,7 1.63,1.27L12,16z" />
-          </vector>
-          EOF
-
-          cat > app/src/main/res/drawable/ic_accessibility.xml <<'EOF'
-          <?xml version="1.0" encoding="utf-8"?>
-          <vector xmlns:android="http://schemas.android.com/apk/res/android"
-              android:width="24dp" android:height="24dp"
-              android:viewportWidth="24" android:viewportHeight="24">
-              <path android:fillColor="#FFFFFF"
-                  android:pathData="M12,2c1.1,0 2,0.9 2,2s-0.9,2 -2,2 -2,-0.9 -2,-2 0.9,-2 2,-2zm9,7h-6v13h-2v-6h-2v6H9V9H3V7h18v2z" />
+              <path android:fillColor="#FFFFFF" android:pathData="M11.99,18.54l-7.37,-5.73L3,14.07l9,7 9,-7 -1.63,-1.27 -7.38,5.74zM12,16l7.36,-5.73L21,9l-9,-7 -9,7 1.63,1.27L12,16z" />
           </vector>
           EOF
 
@@ -2521,8 +3130,7 @@ jobs:
           <vector xmlns:android="http://schemas.android.com/apk/res/android"
               android:width="24dp" android:height="24dp"
               android:viewportWidth="24" android:viewportHeight="24">
-              <path android:fillColor="#FFFFFF"
-                  android:pathData="M7,2v11h3v9l7,-12h-4l4,-8z" />
+              <path android:fillColor="#FFFFFF" android:pathData="M7,2v11h3v9l7,-12h-4l4,-8z" />
           </vector>
           EOF
 
@@ -2531,8 +3139,7 @@ jobs:
           <vector xmlns:android="http://schemas.android.com/apk/res/android"
               android:width="24dp" android:height="24dp"
               android:viewportWidth="24" android:viewportHeight="24">
-              <path android:fillColor="#FFFFFF"
-                  android:pathData="M15.67,4H14V2h-4v2H8.33C7.6,4 7,4.6 7,5.33v15.33C7,21.4 7.6,22 8.33,22h7.33c0.74,0 1.34,-0.6 1.34,-1.33V5.33C17,4.6 16.4,4 15.67,4zM13,18h-2v-5H9l4,-7v5h2l-2,7z" />
+              <path android:fillColor="#FFFFFF" android:pathData="M15.67,4H14V2h-4v2H8.33C7.6,4 7,4.6 7,5.33v15.33C7,21.4 7.6,22 8.33,22h7.33c0.74,0 1.34,-0.6 1.34,-1.33V5.33C17,4.6 16.4,4 15.67,4zM13,18h-2v-5H9l4,-7v5h2l-2,7z" />
           </vector>
           EOF
 
@@ -2541,7 +3148,6 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <resources>
               <string name="app_name">HaloFloat</string>
-              <string name="a11y_desc">Shows the HaloFloat floating bubble and lets its menu run Home, Back, Recents, notifications, quick panel, lock screen, and screenshot. HaloFloat does not read your screen content.</string>
           </resources>
           EOF
 
@@ -2555,16 +3161,6 @@ jobs:
                   <item name="android:navigationBarColor">#FF0A0D12</item>
               </style>
           </resources>
-          EOF
-
-          mkdir -p app/src/main/res/xml
-          cat > app/src/main/res/xml/accessibility_service_config.xml <<'EOF'
-          <?xml version="1.0" encoding="utf-8"?>
-          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
-              android:accessibilityEventTypes="typeWindowStateChanged"
-              android:accessibilityFeedbackType="feedbackGeneric"
-              android:description="@string/a11y_desc"
-              android:notificationTimeout="200" />
           EOF
 
           cat > build.gradle <<'EOF'
