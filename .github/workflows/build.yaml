@@ -1,6 +1,6 @@
 name: Build HaloFloat APK
 
-# HaloFloat v3 - Shizuku-only VirtualDisplay Floating Window Engine
+# HaloFloat v4 - Shizuku-only VirtualDisplay Floating Window Engine
 # Built specifically for Android 12+ & Vivo Funtouch OS 12 (e.g., Vivo Y16 4/64)
 # Uses a real VirtualDisplay via Shizuku UserService (no Accessibility, no windowingMode 5 dependency)
 # Download the APK from Actions > latest run > Artifacts, or from Releases.
@@ -54,8 +54,8 @@ jobs:
                   applicationId 'com.halofloat.app'
                   minSdk 26
                   targetSdk 33
-                  versionCode 3
-                  versionName '3.0'
+                  versionCode 4
+                  versionName '4.0'
               }
 
               buildFeatures {
@@ -192,6 +192,7 @@ jobs:
           package com.halofloat.app;
 
           import android.content.Context;
+          import android.content.ContextWrapper;
           import android.hardware.display.DisplayManager;
           import android.hardware.display.VirtualDisplay;
           import android.hardware.input.InputManager;
@@ -210,16 +211,38 @@ jobs:
 
           /**
            * Shizuku UserService running with shell (UID 2000) privileges.
-           * Creates real public VirtualDisplays, launches apps directly onto them,
-           * and injects touch/key events — bypassing OEM windowingMode 5 restrictions.
+           * Wraps Context as "com.android.shell" so Android 12 DisplayManagerService accepts
+           * createVirtualDisplay() under UID 2000, avoiding SecurityException on Vivo Y16.
            */
           public class FloatHostService extends IFloatHost.Stub {
               private static final int FLAG_PUBLIC = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC;
               private static final int FLAG_PRESENTATION = DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION;
               private static final int FLAG_OWN_CONTENT_ONLY = DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY;
-              private static final int FLAG_SUPPORTS_TOUCH = 1 << 6;       // @hide
-              private static final int FLAG_ROTATES_WITH_CONTENT = 1 << 7; // @hide
+              private static final int FLAG_SUPPORTS_TOUCH = 1 << 6;             // @hide
+              private static final int FLAG_ROTATES_WITH_CONTENT = 1 << 7;       // @hide
               private static final int FLAG_DESTROY_CONTENT_ON_REMOVAL = 1 << 8; // @hide
+
+              /** Claims packageName/opPackageName = "com.android.shell" for UID 2000 checks. */
+              static class ShellContext extends ContextWrapper {
+                  ShellContext(Context base) {
+                      super(base);
+                  }
+
+                  @Override
+                  public String getPackageName() {
+                      return "com.android.shell";
+                  }
+
+                  @Override
+                  public String getOpPackageName() {
+                      return "com.android.shell";
+                  }
+
+                  @Override
+                  public Context getApplicationContext() {
+                      return this;
+                  }
+              }
 
               private final Context ctx;
               private final Map<Integer, VirtualDisplay> displays = new ConcurrentHashMap<>();
@@ -238,6 +261,33 @@ jobs:
 
               public FloatHostService(Context context) {
                   this.ctx = context;
+              }
+
+              private Context resolveShellContext(StringBuilder errs) {
+                  if (ctx != null) {
+                      return new ShellContext(ctx);
+                  }
+                  try {
+                      Class<?> at = Class.forName("android.app.ActivityThread");
+                      Method cur = at.getDeclaredMethod("currentActivityThread");
+                      cur.setAccessible(true);
+                      Object thread = cur.invoke(null);
+                      if (thread == null) {
+                          Method sm = at.getDeclaredMethod("systemMain");
+                          sm.setAccessible(true);
+                          thread = sm.invoke(null);
+                      }
+                      if (thread != null) {
+                          Method getSys = at.getDeclaredMethod("getSystemContext");
+                          getSys.setAccessible(true);
+                          Context sys = (Context) getSys.invoke(thread);
+                          if (sys != null) return new ShellContext(sys);
+                      }
+                  } catch (Throwable t) {
+                      errs.append("ActivityThread: ").append(t.getClass().getSimpleName())
+                              .append(": ").append(t.getMessage()).append("\n");
+                  }
+                  return null;
               }
 
               private synchronized void ensureInput() {
@@ -269,25 +319,24 @@ jobs:
                       lastError = "Invalid surface";
                       return -1;
                   }
+                  StringBuilder errs = new StringBuilder();
+                  Context shellCtx = resolveShellContext(errs);
                   DisplayManager dm = null;
-                  if (ctx != null) {
-                      dm = (DisplayManager) ctx.getSystemService(Context.DISPLAY_SERVICE);
+                  if (shellCtx != null) {
+                      try {
+                          dm = (DisplayManager) shellCtx.getSystemService(Context.DISPLAY_SERVICE);
+                      } catch (Throwable t) {
+                          errs.append("getSystemService: ").append(t.getMessage()).append("\n");
+                      }
                   }
                   if (dm == null) {
-                      try {
-                          Class<?> dmg = Class.forName("android.hardware.display.DisplayManagerGlobal");
-                          Object global = dmg.getDeclaredMethod("getInstance").invoke(null);
-                          if (global == null) {
-                              lastError = "DisplayManagerGlobal null";
-                              return -1;
-                          }
-                      } catch (Throwable ignored) {
-                      }
-                      lastError = "DisplayManager unavailable in host";
+                      errs.append("DisplayManager unavailable in host");
+                      lastError = errs.toString().trim();
                       return -1;
                   }
 
                   String name = "HaloFloat-" + counter.getAndIncrement();
+                  // Note: Do NOT include TRUSTED (1<<10) — Android 12 only allows SYSTEM_UID for TRUSTED.
                   int[] flagAttempts = new int[]{
                           FLAG_PUBLIC | FLAG_OWN_CONTENT_ONLY | FLAG_SUPPORTS_TOUCH | FLAG_ROTATES_WITH_CONTENT | FLAG_DESTROY_CONTENT_ON_REMOVAL,
                           FLAG_PUBLIC | FLAG_OWN_CONTENT_ONLY | FLAG_SUPPORTS_TOUCH,
@@ -305,9 +354,12 @@ jobs:
                               return id;
                           }
                       } catch (Throwable t) {
-                          lastError = "createVD(flags=" + flags + "): " + t.getClass().getSimpleName() + ": " + t.getMessage();
+                          errs.append("flags=0x").append(Integer.toHexString(flags)).append(": ")
+                                  .append(t.getClass().getSimpleName()).append(": ")
+                                  .append(t.getMessage()).append("\n");
                       }
                   }
+                  lastError = errs.toString().trim();
                   return -1;
               }
 
@@ -344,7 +396,6 @@ jobs:
                   String cmd = "am start --display " + displayId + " -f 0x10000000 -n " + comp;
                   String out = runShell(cmd);
                   if (out.toLowerCase().contains("error:") || out.toLowerCase().contains("exception")) {
-                      // Retry with --user 0 and no extra flags
                       String out2 = runShell("am start --user 0 --display " + displayId + " -n " + comp);
                       if (out2.toLowerCase().contains("error:") || out2.toLowerCase().contains("exception")) {
                           lastError = out2.trim();
@@ -545,7 +596,7 @@ jobs:
                               .daemon(false)
                               .processNameSuffix("vd_host")
                               .debuggable(false)
-                              .version(3);
+                              .version(4);
                       Shizuku.bindUserService(boundArgs, CONN);
                   } catch (Throwable t) {
                       binding = false;
