@@ -62,8 +62,8 @@ jobs:
               applicationId 'com.sttar.floatspace'
               minSdk 26
               targetSdk 33
-              versionCode 4
-              versionName '1.3.0'
+              versionCode 5
+              versionName '1.4.0'
             }
             buildFeatures { aidl true }
             compileOptions {
@@ -362,6 +362,16 @@ jobs:
               fun p(c: Context) = c.getSharedPreferences("fd", Context.MODE_PRIVATE)
               fun sel(c: Context) = (p(c).getString("sel", "") ?: "").split("|").filter { it.isNotEmpty() }
               fun setSel(c: Context, l: Collection<String>) { p(c).edit().putString("sel", l.joinToString("|")).apply() }
+              fun openWins(c: Context): List<String> =
+                  (p(c).getString("open_windows", "") ?: "").split("|").filter { it.isNotBlank() }
+              fun setOpenWins(c: Context, l: Collection<String>) {
+                  p(c).edit().putString("open_windows", l.distinct().joinToString("|")).apply()
+              }
+              fun rememberWin(c: Context, pkg: String, opened: Boolean) {
+                  val current = openWins(c).toMutableSet()
+                  if (opened) current.add(pkg) else current.remove(pkg)
+                  setOpenWins(c, current)
+              }
           }
 
           object Sz {
@@ -469,6 +479,7 @@ jobs:
               private var bv: View? = null
               private var panel: View? = null
               private var wl: PowerManager.WakeLock? = null
+              private var screenOff = false
               private val bp = WindowManager.LayoutParams()
               private val ovType = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
               private val baseFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
@@ -499,16 +510,22 @@ jobs:
                   try { Shizuku.bindUserService(args, conn) } catch (_: Throwable) {}
               }
 
-              // After screen off / lock / unlock: reconnect Shizuku and re-attach every window's picture
+              // Keep the foreground service and reattach existing display surfaces after unlock.
               private val screenR = object : BroadcastReceiver() {
                   override fun onReceive(c: Context, i: Intent) {
+                      if (i.action == Intent.ACTION_SCREEN_OFF) {
+                          screenOff = true
+                          updateWakeLock()
+                          return
+                      }
+                      screenOff = false
+                      updateWakeLock()
                       bindShell()
                       refreshNotif()
                       hd.postDelayed({
                           bindShell()
                           val pauseHidden = Store.p(this@FloatService).getBoolean("pause_minimized", true)
                           for (w in wins.values.toList()) {
-                              // Keep game displays attached while minimized; pause only ordinary apps.
                               setDisplayPaused(w, w.hidden && pauseHidden && !w.isGame, force = true)
                               if (w.isGame && w.hidden) scheduleGameWatchdog(w)
                               w.tv?.postInvalidate()
@@ -539,32 +556,70 @@ jobs:
               override fun onBind(i: Intent?): IBinder? = null
 
               override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
-                  if (i?.action == "STOP") { stopSelf(); return START_NOT_STICKY }
+                  if (i?.action == "STOP") {
+                      Store.setOpenWins(this, emptyList())
+                      Store.p(this).edit().putBoolean("service_running", false).apply()
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
                   return START_STICKY
               }
 
               override fun onCreate() {
                   super.onCreate()
+                  val wasRunning = Store.p(this).getBoolean("service_running", false)
+                  Store.p(this).edit().putBoolean("service_running", true).apply()
                   running = true
                   wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  screenOff = !(getSystemService(PowerManager::class.java)?.isInteractive ?: true)
                   startForeground(1, notif())
                   updateWakeLock()
                   try { Shizuku.addBinderReceivedListenerSticky(binderL) } catch (_: Throwable) {}
                   try { Shizuku.addBinderDeadListener(deadL) } catch (_: Throwable) {}
                   try {
                       registerReceiver(screenR, IntentFilter().apply {
+                          addAction(Intent.ACTION_SCREEN_OFF)
                           addAction(Intent.ACTION_SCREEN_ON)
                           addAction(Intent.ACTION_USER_PRESENT)
                       })
                   } catch (_: Throwable) {}
                   bindShell()
-                  try { addBubble() } catch (_: Exception) { stopSelf() }
+                  try { addBubble() } catch (_: Exception) { stopSelf(); return }
+                  if (wasRunning) hd.postDelayed({ restoreOpenWindows() }, 1200)
+              }
+
+              private fun restoreOpenWindows() {
+                  val pending = Store.openWins(this).take(MAX)
+                  if (pending.isEmpty()) return
+                  var attempts = 0
+                  val retry = object : Runnable {
+                      override fun run() {
+                          if (!running) return
+                          if (!Sz.ready()) {
+                              if (attempts++ < 30) hd.postDelayed(this, 2000)
+                              else refreshNotif()
+                              return
+                          }
+                          bindShell()
+                          pending.forEachIndexed { index, pkg ->
+                              if (packageManager.getLaunchIntentForPackage(pkg) != null) {
+                                  hd.postDelayed({
+                                      if (wins[pkg] == null && wins.size < MAX) openApp(pkg)
+                                  }, index * 700L)
+                              } else {
+                                  Store.rememberWin(this@FloatService, pkg, false)
+                              }
+                          }
+                      }
+                  }
+                  hd.post(retry)
               }
 
               override fun onDestroy() {
                   running = false
                   hidePanel()
                   wins.values.toList().forEach { closeWin(it) }
+                  Store.p(this).edit().putBoolean("service_running", false).apply()
                   try { wm.removeView(bv) } catch (_: Exception) {}
                   try { unregisterReceiver(screenR) } catch (_: Throwable) {}
                   try { Shizuku.removeBinderDeadListener(deadL) } catch (_: Throwable) {}
@@ -574,10 +629,10 @@ jobs:
               }
 
               private fun updateWakeLock() {
-                  val keepActive = Store.p(this).getBoolean("wake", false)
+                  val keepActive = Store.p(this).getBoolean("wake", true)
                   val allowHidden = !Store.p(this).getBoolean("pause_minimized", true)
                   val hasActiveWindow = wins.values.any { !it.hidden || allowHidden || it.isGame }
-                  if (keepActive && hasActiveWindow) {
+                  if (keepActive && hasActiveWindow && screenOff) {
                       if (wl?.isHeld != true) {
                           try {
                               wl = (getSystemService(POWER_SERVICE) as PowerManager)
@@ -698,9 +753,11 @@ jobs:
               // Based on the SHORT side of the window, so portrait <-> landscape gives the same DPI.
               // (A DPI change restarts most apps; an orientation change alone does not.)
               private fun calcDpi(contentW: Int, contentH: Int): Int {
-                  // Keep the phone's real density. Scaling DPI down with the window width makes
-                  // apps believe they still have full-screen dp width, causing clipped layouts.
-                  return resources.displayMetrics.densityDpi.coerceIn(120, 640)
+                  // Set a phone-sized logical width once at launch so narrow floating windows
+                  // don't make apps render as if they were only ~200dp wide.
+                  // This density stays fixed during resize to avoid Activity configuration restarts.
+                  val targetWidthDp = 360f
+                  return (contentW * 160f / targetWidthDp).toInt().coerceIn(120, 320)
               }
 
               private fun cloneScaledTouch(e: MotionEvent, tv: View, win: Win): MotionEvent {
@@ -744,11 +801,11 @@ jobs:
                   val startLand = isGame && p.getBoolean("game_land", true)
 
                   val (portW, portH) = screenPortraitBounds()
-                  val f = when (sizePref) { 0 -> 0.70f; 2 -> 0.96f; else -> 0.88f }
-                  val tb = dp(38)
+                  val f = when (sizePref) { 0 -> 0.82f; 2 -> 0.98f; else -> 0.94f }
+                  val tb = dp(42)
 
                   val baseW = (portW * f).toInt() and -2
-                  val baseH = min(baseW * portH / portW, (portH * 0.86f).toInt() - tb) and -2
+                  val baseH = min(baseW * portH / portW, (portH * 0.88f).toInt() - tb) and -2
 
                   val contentW = if (startLand) min((portW * 0.94f).toInt(), baseH) and -2 else baseW
                   val contentH = if (startLand) (contentW * portW / portH) and -2 else baseH
@@ -765,8 +822,10 @@ jobs:
                       contentW, contentH + tb, ovType, baseFlags or keepOn, PixelFormat.TRANSLUCENT
                   ).apply {
                       gravity = Gravity.TOP or Gravity.START
-                      x = max(dp(8), (portW - contentW) / 2 + wins.size * dp(18))
-                      y = dp(52) + wins.size * dp(24)
+                      x = ((portW - contentW) / 2 + wins.size * dp(10))
+                          .coerceIn(dp(4), max(dp(4), portW - contentW - dp(4)))
+                      y = (dp(48) + wins.size * dp(20))
+                          .coerceAtMost(max(dp(8), portH - contentH - tb - dp(8)))
                   }
 
                   // Do NOT apply clipToOutline over TextureView (causes cropped/offset frames on some OEM ROMs)
@@ -826,46 +885,13 @@ jobs:
                           tv.setTransform(Matrix())
                           startVd(win, st, sw, sh)
                       }
-                      override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, sw: Int, sh: Int) {
-                          tv.setTransform(Matrix())
-                          win.resizeRun?.let { hd.removeCallbacks(it) }
-                          val r = Runnable {
-                              val nw = sw and -2
-                              val nh = sh and -2
-                              val sf = win.surface
-                              if (nw > 0 && nh > 0 && sf != null &&
-                                  (nw != win.vdW || nh != win.vdH)) {
-                                  // Recalculate density for the new physical window size so apps
-                                  // update their layout instead of stretching/cropping the old frame.
-                                  val nextDpi = calcDpi(nw, nh)
-                                  st.setDefaultBufferSize(nw, nh)
-                                  win.vdW = nw
-                                  win.vdH = nh
-                                  win.dpi = nextDpi
-
-                                  try {
-                                      if (win.remote) {
-                                          val remoteShell = shell
-                                          if (remoteShell != null) {
-                                              remoteShell.resizeDisplay(win.display, nw, nh, nextDpi, sf)
-                                          } else {
-                                              bindShell()
-                                          }
-                                      } else {
-                                          win.vd?.resize(nw, nh, nextDpi)
-                                          win.vd?.setSurface(sf)
-                                      }
-                                  } catch (_: Throwable) {
-                                      toast("Could not update floating display size")
-                                  }
-                                  tv.post { tv.invalidate() }
-                              }
-                          }
-                          win.resizeRun = r
-                          // Debounce resize gestures: apply the final size once the finger pauses,
-                          // avoiding repeated Activity configuration restarts while dragging.
-                          hd.postDelayed(r, 180)
-                      }
+                       override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, sw: Int, sh: Int) {
+                           // Keep VirtualDisplay metrics unchanged. TextureView scales the existing
+                           // frame into the new window bounds; touch input is mapped to vdW/vdH.
+                           // Calling VirtualDisplay.resize() here forces many apps to recreate.
+                           tv.setTransform(Matrix())
+                           tv.postInvalidate()
+                       }
                       override fun onSurfaceTextureDestroyed(st: SurfaceTexture) = true
                       override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
                   }
@@ -923,6 +949,7 @@ jobs:
                   win.tv = tv
                   win.lp = lp
                   wins[pkg] = win
+                  Store.rememberWin(this, pkg, true)
                   updateWakeLock()
 
                   try {
@@ -939,7 +966,7 @@ jobs:
               private fun toggleRotate(win: Win) {
                   val lp = win.lp ?: return
                   val root = win.root ?: return
-                  val tb = dp(38)
+                  val tb = dp(42)
                   val (portW, portH) = screenPortraitBounds()
                   win.landscape = !win.landscape
 
@@ -1198,6 +1225,7 @@ jobs:
 
               private fun closeWin(w: Win) {
                   wins.remove(w.pkg)
+                  Store.rememberWin(this, w.pkg, false)
                   stopGameWatchdog(w)
                   updateWakeLock()
                   removeMini(w)
@@ -1279,7 +1307,11 @@ jobs:
                   }
                   val bar = LinearLayout(this).apply { gravity = Gravity.CENTER; setPadding(0, dp(12), 0, 0) }
                   bar.addView(chip("Close all") { wins.values.toList().forEach { closeWin(it) }; hidePanel() })
-                  bar.addView(chip("Stop") { stopSelf() }, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(8) })
+                  bar.addView(chip("Stop") {
+                       Store.setOpenWins(this@FloatService, emptyList())
+                       Store.p(this@FloatService).edit().putBoolean("service_running", false).apply()
+                       stopSelf()
+                   }, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(8) })
                   card.addView(bar)
                   root.addView(card, FrameLayout.LayoutParams(min(sw - dp(24), dp(330)), -2, Gravity.CENTER))
                   card.apply { alpha = 0f; scaleX = 0.9f; scaleY = 0.9f; animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(160).start() }
@@ -1426,7 +1458,7 @@ jobs:
                   set.addView(sw("Open games in floating Landscape", "game_land", true))
                   set.addView(sw("Pause rendering when minimized (non-game apps only)", "pause_minimized", true))
                   set.addView(sw("Keep screen on while games are open", "game_keep_on", false))
-                  set.addView(sw("Keep CPU awake while a window is active", "wake", false))
+                  set.addView(sw("Keep CPU awake while a window is active", "wake", true))
                   set.addView(sw("Start on boot", "boot", false))
                   set.addView(TextView(this).apply { text = "FLOATING WINDOW SIZE"; textSize = 11f; letterSpacing = 0.08f; typeface = Typeface.DEFAULT_BOLD; setTextColor(0xFF9DA4B7.toInt()); setPadding(dp(16), dp(12), dp(16), 0) })
                   val rg = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL; setPadding(dp(16), dp(4), dp(16), dp(10)) }
