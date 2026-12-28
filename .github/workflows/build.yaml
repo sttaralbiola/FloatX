@@ -1048,8 +1048,9 @@ jobs:
 
               private fun showWin(w: Win) {
                   val l = w.lp ?: return
-                  if (Store.p(this).getBoolean("pause_minimized", true))
-                      setDisplayPaused(w, false, force = true)
+                  // Always reattach the same Surface on restore, even if the power-save
+                  // preference was changed while this app was minimized.
+                  setDisplayPaused(w, false, force = true)
                   l.alpha = 1f
                   l.flags = l.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
                   try { wm.updateViewLayout(w.root, l) } catch (_: Exception) {}
