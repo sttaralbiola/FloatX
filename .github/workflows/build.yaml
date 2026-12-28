@@ -89,7 +89,7 @@ jobs:
               oneway void key(int code, int displayId) = 2;
               oneway void exec(String cmd) = 3;
               int createDisplay(String name, int w, int h, int dpi, in Surface surface) = 4;
-              oneway void resizeDisplay(int displayId, int w, int h, int dpi) = 5;
+              oneway void resizeDisplay(int displayId, int w, int h, int dpi, in Surface surface) = 5;
               oneway void releaseDisplay(int displayId) = 6;
           }
           EOF
@@ -263,8 +263,13 @@ jobs:
                   return -1
               }
 
-              override fun resizeDisplay(id: Int, w: Int, h: Int, dpi: Int) {
-                  try { vds[id]?.resize(w, h, dpi) } catch (_: Throwable) {}
+              override fun resizeDisplay(id: Int, w: Int, h: Int, dpi: Int, surface: Surface) {
+                  try {
+                      val display = vds[id] ?: return
+                      display.resize(w, h, dpi)
+                      // Re-attach the resized SurfaceTexture buffer after changing display metrics.
+                      display.setSurface(surface)
+                  } catch (_: Throwable) {}
               }
 
               override fun releaseDisplay(id: Int) {
@@ -771,16 +776,39 @@ jobs:
                           val r = Runnable {
                               val nw = sw and -2
                               val nh = sh and -2
-                              // keep win.dpi unchanged on purpose; only resize when the size really changed
-                              if (nw > 0 && nh > 0 && (nw != win.vdW || nh != win.vdH)) {
+                              val sf = win.surface
+                              if (nw > 0 && nh > 0 && sf != null &&
+                                  (nw != win.vdW || nh != win.vdH)) {
+                                  // Recalculate density for the new physical window size so apps
+                                  // update their layout instead of stretching/cropping the old frame.
+                                  val nextDpi = calcDpi(nw, nh)
+                                  st.setDefaultBufferSize(nw, nh)
                                   win.vdW = nw
                                   win.vdH = nh
-                                  st.setDefaultBufferSize(nw, nh)
-                                  if (win.remote) { try { shell?.resizeDisplay(win.display, nw, nh, win.dpi) } catch (_: Throwable) {} } else { try { win.vd?.resize(nw, nh, win.dpi) } catch (_: Exception) {} }
+                                  win.dpi = nextDpi
+
+                                  try {
+                                      if (win.remote) {
+                                          val remoteShell = shell
+                                          if (remoteShell != null) {
+                                              remoteShell.resizeDisplay(win.display, nw, nh, nextDpi, sf)
+                                          } else {
+                                              bindShell()
+                                          }
+                                      } else {
+                                          win.vd?.resize(nw, nh, nextDpi)
+                                          win.vd?.setSurface(sf)
+                                      }
+                                  } catch (_: Throwable) {
+                                      toast("Could not update floating display size")
+                                  }
+                                  tv.post { tv.invalidate() }
                               }
                           }
                           win.resizeRun = r
-                          hd.postDelayed(r, 400)
+                          // Debounce resize gestures: apply the final size once the finger pauses,
+                          // avoiding repeated Activity configuration restarts while dragging.
+                          hd.postDelayed(r, 180)
                       }
                       override fun onSurfaceTextureDestroyed(st: SurfaceTexture) = true
                       override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
@@ -815,7 +843,11 @@ jobs:
                               val sc = realScreen()
                               lp.width = (rw + (e.rawX - px).toInt()).coerceIn(dp(220), sc.x) and -2
                               lp.height = (rh + (e.rawY - py).toInt()).coerceIn(dp(220), sc.y) and -2
-                              try { wm.updateViewLayout(root, lp) } catch (_: Exception) {}
+                              try {
+                                  wm.updateViewLayout(root, lp)
+                                  root.requestLayout()
+                                  tv.requestLayout()
+                              } catch (_: Exception) {}
                           }
                       }
                       true
