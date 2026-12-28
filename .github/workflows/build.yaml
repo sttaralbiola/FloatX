@@ -62,8 +62,8 @@ jobs:
               applicationId 'com.sttar.floatspace'
               minSdk 26
               targetSdk 33
-              versionCode 2
-              versionName '1.1.0'
+              versionCode 3
+              versionName '1.2.0'
             }
             buildFeatures { aidl true }
             compileOptions {
@@ -93,6 +93,7 @@ jobs:
               oneway void releaseDisplay(int displayId) = 6;
               oneway void pauseDisplay(int displayId) = 7;
               oneway void resumeDisplay(int displayId, in Surface surface) = 8;
+              boolean isPackageTaskOnDisplay(String pkg, int displayId) = 9;
           }
           EOF
 
@@ -173,6 +174,7 @@ jobs:
           cat > $K/ShellService.kt <<'EOF'
           package com.sttar.floatspace
 
+          import android.app.ActivityManager
           import android.content.Context
           import android.hardware.display.DisplayManager
           import android.hardware.display.VirtualDisplay
@@ -280,6 +282,22 @@ jobs:
 
               override fun resumeDisplay(id: Int, surface: Surface) {
                   try { vds[id]?.setSurface(surface) } catch (_: Throwable) {}
+              }
+
+              @Suppress("DEPRECATION")
+              override fun isPackageTaskOnDisplay(pkg: String, displayId: Int): Boolean {
+                  // Query Android's task list directly; avoid spawning a dumpsys process every 7 seconds.
+                  if (!pkg.matches(Regex("[A-Za-z0-9_.]+"))) return true
+                  return try {
+                      if (Build.VERSION.SDK_INT < 29) return true
+                      val am = (ctx ?: return true).getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+                      am.getRunningTasks(100).any {
+                          it.displayId == displayId && it.topActivity?.packageName == pkg
+                      }
+                  } catch (_: Throwable) {
+                      // Fail closed: don't repeatedly relaunch an app when task inspection is unavailable.
+                      true
+                  }
               }
 
               override fun releaseDisplay(id: Int) {
@@ -434,6 +452,8 @@ jobs:
                   var tries = 0
                   var remote = false
                   var surfacePaused = false
+                  var keepAliveRun: Runnable? = null
+                  var lastRecoveryAt = 0L
                   var vdTries = 0
               }
 
@@ -461,7 +481,7 @@ jobs:
               }
               private val args by lazy {
                   Shizuku.UserServiceArgs(ComponentName(packageName, ShellService::class.java.name))
-                      .daemon(false).processNameSuffix("shell").debuggable(false).version(4)
+                      .daemon(false).processNameSuffix("shell").debuggable(false).version(5)
               }
               private val binderL = Shizuku.OnBinderReceivedListener { bindShell(); refreshNotif() }
               private val deadL = Shizuku.OnBinderDeadListener { shell = null; refreshNotif() }
@@ -482,8 +502,9 @@ jobs:
                           bindShell()
                           val pauseHidden = Store.p(this@FloatService).getBoolean("pause_minimized", true)
                           for (w in wins.values.toList()) {
-                              // Reattach the existing display surface; never relaunch the app task.
-                              setDisplayPaused(w, w.hidden && pauseHidden, force = true)
+                              // Keep game displays attached while minimized; pause only ordinary apps.
+                              setDisplayPaused(w, w.hidden && pauseHidden && !w.isGame, force = true)
+                              if (w.isGame && w.hidden) scheduleGameWatchdog(w)
                               w.tv?.postInvalidate()
                           }
                       }, 600)
@@ -549,7 +570,7 @@ jobs:
               private fun updateWakeLock() {
                   val keepActive = Store.p(this).getBoolean("wake", false)
                   val allowHidden = !Store.p(this).getBoolean("pause_minimized", true)
-                  val hasActiveWindow = wins.values.any { !it.hidden || allowHidden }
+                  val hasActiveWindow = wins.values.any { !it.hidden || allowHidden || it.isGame }
                   if (keepActive && hasActiveWindow) {
                       if (wl?.isHeld != true) {
                           try {
@@ -1032,12 +1053,55 @@ jobs:
                   }
               }
 
+              // ---- Seven-second game task watchdog while minimized.
+              // It does not synthesize input or defeat a game's inactivity timer. It only
+              // restores the app task if Android removed it from this virtual display.
+              private fun scheduleGameWatchdog(w: Win) {
+                  if (!w.isGame || !w.hidden || wins[w.pkg] !== w || w.keepAliveRun != null) return
+                  val task = object : Runnable {
+                      override fun run() {
+                          if (!w.isGame || !w.hidden || wins[w.pkg] !== w) {
+                              w.keepAliveRun = null
+                              return
+                          }
+                          val remoteShell = shell
+                          if (remoteShell == null) {
+                              bindShell()
+                          } else {
+                              val stillOnDisplay = try {
+                                  remoteShell.isPackageTaskOnDisplay(w.pkg, w.display)
+                              } catch (_: Throwable) {
+                                  true
+                              }
+                              val now = SystemClock.elapsedRealtime()
+                              // A 14-second cooldown prevents repeated task launches if the
+                              // firmware returns incomplete task information.
+                              if (!stillOnDisplay && now - w.lastRecoveryAt >= 14000L) {
+                                  w.lastRecoveryAt = now
+                                  launchOn(w)
+                              }
+                          }
+                          hd.postDelayed(this, 7000L)
+                      }
+                  }
+                  w.keepAliveRun = task
+                  hd.postDelayed(task, 7000L)
+              }
+
+              private fun stopGameWatchdog(w: Win) {
+                  w.keepAliveRun?.let { hd.removeCallbacks(it) }
+                  w.keepAliveRun = null
+              }
+
               private fun hideWin(w: Win) {
                   val l = w.lp ?: return
                   if (w.hidden) return
                   w.hidden = true
-                  if (Store.p(this).getBoolean("pause_minimized", true))
+                  // Detaching the surface can suspend/evict games on some Android 12 ROMs.
+                  // Keep game output connected; pause only non-game apps to save power.
+                  if (!w.isGame && Store.p(this).getBoolean("pause_minimized", true))
                       setDisplayPaused(w, true, force = true)
+                  if (w.isGame) scheduleGameWatchdog(w)
                   l.alpha = 0f
                   l.flags = l.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
                   try { wm.updateViewLayout(w.root, l) } catch (_: Exception) {}
@@ -1048,6 +1112,7 @@ jobs:
 
               private fun showWin(w: Win) {
                   val l = w.lp ?: return
+                  stopGameWatchdog(w)
                   // Always reattach the same Surface on restore, even if the power-save
                   // preference was changed while this app was minimized.
                   setDisplayPaused(w, false, force = true)
@@ -1127,6 +1192,7 @@ jobs:
 
               private fun closeWin(w: Win) {
                   wins.remove(w.pkg)
+                  stopGameWatchdog(w)
                   updateWakeLock()
                   removeMini(w)
                   w.resizeRun?.let { hd.removeCallbacks(it) }
@@ -1352,7 +1418,7 @@ jobs:
 
                   val set = card()
                   set.addView(sw("Open games in floating Landscape", "game_land", true))
-                  set.addView(sw("Pause rendering when minimized (lower heat; may pause games)", "pause_minimized", true))
+                  set.addView(sw("Pause rendering when minimized (non-game apps only)", "pause_minimized", true))
                   set.addView(sw("Keep screen on while games are open", "game_keep_on", false))
                   set.addView(sw("Keep CPU awake while a window is active", "wake", false))
                   set.addView(sw("Start on boot", "boot", false))
