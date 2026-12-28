@@ -62,8 +62,8 @@ jobs:
               applicationId 'com.sttar.floatdock'
               minSdk 26
               targetSdk 33
-              versionCode 8
-              versionName '3.5'
+              versionCode 7
+              versionName '3.4'
             }
             buildFeatures { aidl true }
             compileOptions {
@@ -110,7 +110,7 @@ jobs:
               android:icon="@mipmap/ic_launcher"
               android:allowBackup="false"
               android:hardwareAccelerated="true"
-              android:theme="@style/AppTheme">
+              android:theme="@android:style/Theme.Material.Light.NoActionBar">
               <activity android:name=".MainActivity" android:exported="true" android:windowSoftInputMode="adjustPan">
                 <intent-filter>
                   <action android:name="android.intent.action.MAIN"/>
@@ -135,18 +135,7 @@ jobs:
           EOF
 
           cat > $R/values/colors.xml <<'EOF'
-          <resources><color name="ic_bg">#FF526DFF</color></resources>
-          EOF
-
-          cat > $R/values/styles.xml <<'EOF'
-          <resources>
-            <style name="AppTheme" parent="@android:style/Theme.Material.NoActionBar">
-              <item name="android:colorAccent">#6D8BFF</item>
-              <item name="android:statusBarColor">#090A0F</item>
-              <item name="android:navigationBarColor">#090A0F</item>
-              <item name="android:windowLightStatusBar">false</item>
-            </style>
-          </resources>
+          <resources><color name="ic_bg">#FF0A84FF</color></resources>
           EOF
 
           D='M6,4h3a2,2 0 0 1 2,2v3a2,2 0 0 1 -2,2h-3a2,2 0 0 1 -2,-2v-3a2,2 0 0 1 2,-2zM15,4h3a2,2 0 0 1 2,2v3a2,2 0 0 1 -2,2h-3a2,2 0 0 1 -2,-2v-3a2,2 0 0 1 2,-2zM6,13h3a2,2 0 0 1 2,2v3a2,2 0 0 1 -2,2h-3a2,2 0 0 1 -2,-2v-3a2,2 0 0 1 2,-2zM15,13h3a2,2 0 0 1 2,2v3a2,2 0 0 1 -2,2h-3a2,2 0 0 1 -2,-2v-3a2,2 0 0 1 2,-2z'
@@ -555,10 +544,7 @@ jobs:
                   val v = ImageView(this).apply {
                       setImageResource(R.drawable.ic_dock)
                       setPadding(dp(12), dp(12), dp(12), dp(12))
-                      background = GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(0xFF526DFF.toInt(), 0xFF895CFF.toInt())).apply {
-                          shape = GradientDrawable.OVAL
-                          setStroke(dp(1), 0x77FFFFFF)
-                      }
+                      background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(0xE61C1C1E.toInt()); setStroke(dp(1), 0x44FFFFFF) }
                       elevation = dp(6).toFloat()
                   }
                   bp.apply {
@@ -725,8 +711,8 @@ jobs:
                   val bar = LinearLayout(this).apply {
                       gravity = Gravity.CENTER_VERTICAL
                       background = GradientDrawable().apply {
-                          setColor(0xFF171B26.toInt())
-                          setStroke(dp(1), 0x665B7CFF)
+                          setColor(0xFF1C1C1E.toInt())
+                          setStroke(dp(1), 0x44FFFFFF)
                       }
                       setPadding(dp(8), 0, dp(2), 0)
                   }
@@ -904,7 +890,7 @@ jobs:
                           return
                       }
                   }
-                  toast("Using the device-compatible virtual display mode")
+                  toast("Trusted display not available on this ROM - baka mag-lock ang window pag nag-screen off")
                   // 2) Fallback: display owned by this app (old behaviour)
                   // PUBLIC | OWN_CONTENT_ONLY | SUPPORTS_TOUCH | DESTROY_CONTENT_ON_REMOVAL
                   // (no ROTATES_WITH_CONTENT: the display must keep the exact shape of the window, so the picture and touches always line up)
@@ -982,8 +968,8 @@ jobs:
                   val v = FrameLayout(this).apply {
                       background = GradientDrawable().apply {
                           cornerRadius = dp(14).toFloat()
-                          setColor(0xFF1A1F2C.toInt())
-                          setStroke(dp(1), 0x665B7CFF)
+                          setColor(0xE61C1C1E.toInt())
+                          setStroke(dp(1), 0x66FFFFFF)
                       }
                       elevation = dp(6).toFloat()
                   }
@@ -1071,25 +1057,16 @@ jobs:
                   val card = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
                       setPadding(dp(14), dp(16), dp(14), dp(14))
-                      background = GradientDrawable().apply {
-                          cornerRadius = dp(28).toFloat()
-                          setColor(0xF0141722.toInt())
-                          setStroke(dp(1), 0x665B6FFF)
-                      }
+                      background = GradientDrawable().apply { cornerRadius = dp(30).toFloat(); setColor(0xD9242426.toInt()) }
                       isClickable = true
                   }
                   card.addView(TextView(this).apply {
-                      text = "Your floating apps"; setTextColor(Color.WHITE); textSize = 19f; typeface = Typeface.DEFAULT_BOLD
-                      setPadding(dp(6), 0, 0, dp(2))
-                  })
-                  card.addView(TextView(this).apply {
-                      text = "Tap an icon to open it in a floating window"
-                      setTextColor(0xFF9AA4BA.toInt()); textSize = 12f
-                      setPadding(dp(6), 0, 0, dp(12))
+                      text = "Apps & Games"; setTextColor(Color.WHITE); textSize = 18f; typeface = Typeface.DEFAULT_BOLD
+                      setPadding(dp(6), 0, 0, dp(10))
                   })
                   if (apps.isEmpty()) {
                       card.addView(TextView(this).apply {
-                          text = "No apps selected yet. Open FloatDock and choose apps first."
+                          text = "Walang napiling apps o games. Buksan ang FloatDock at pumili."
                           setTextColor(0xFFCCCCCC.toInt()); setPadding(dp(6), dp(6), dp(6), dp(6))
                       })
                   } else {
@@ -1173,18 +1150,17 @@ jobs:
 
               override fun onCreate(b: Bundle?) {
                   super.onCreate(b)
-                  window.statusBarColor = 0xFF090A0F.toInt()
-                  window.navigationBarColor = 0xFF090A0F.toInt()
+                  window.statusBarColor = 0xFFF2F2F7.toInt()
                   @Suppress("DEPRECATION")
-                  window.decorView.systemUiVisibility = 0
+                  window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
                   sel.addAll(Store.sel(this))
                   if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 7)
                   try { Shizuku.addRequestPermissionResultListener(permL); Shizuku.addBinderReceivedListener(binderL) } catch (_: Throwable) {}
 
                   val lv = ListView(this)
-                  lv.divider = ColorDrawable(0xFF252A35.toInt()); lv.dividerHeight = 1
+                  lv.divider = ColorDrawable(0xFFE5E5EA.toInt()); lv.dividerHeight = 1
                   lv.setHeaderDividersEnabled(false)
-                  lv.setBackgroundColor(0xFF090A0F.toInt())
+                  lv.setBackgroundColor(0xFFF2F2F7.toInt())
                   lv.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
                   lv.addHeaderView(header(), null, false)
                   adapter = Ad()
@@ -1217,13 +1193,11 @@ jobs:
 
               private fun card() = LinearLayout(this).apply {
                   orientation = LinearLayout.VERTICAL
-                  background = GradientDrawable().apply { cornerRadius = dp(18).toFloat(); setColor(0xFF171B26.toInt()); setStroke(dp(1), 0xFF252B3A.toInt()) }
+                  background = GradientDrawable().apply { cornerRadius = dp(16).toFloat(); setColor(Color.WHITE) }
               }
 
               private fun sw(t: String, k: String, d: Boolean) = Switch(this).apply {
-                  text = t; textSize = 13f; setTextColor(0xFFE5E8F1.toInt()); setPadding(dp(16), dp(12), dp(16), dp(12))
-                  thumbTintList = android.content.res.ColorStateList.valueOf(0xFF6D8BFF.toInt())
-                  trackTintList = android.content.res.ColorStateList.valueOf(0xFF42495B.toInt())
+                  text = t; textSize = 15f; setPadding(dp(16), dp(12), dp(16), dp(12))
                   isChecked = Store.p(context).getBoolean(k, d)
                   setOnCheckedChangeListener { _, v -> Store.p(context).edit().putBoolean(k, v).apply() }
               }
@@ -1247,23 +1221,18 @@ jobs:
                       tv.setTextColor(if (active) Color.WHITE else 0xFF1C1C1E.toInt())
                       tv.background = GradientDrawable().apply {
                           cornerRadius = dp(18).toFloat()
-                          setColor(if (active) 0xFF526DFF.toInt() else 0xFF252A35.toInt())
+                          setColor(if (active) 0xFF0A84FF.toInt() else Color.WHITE)
                       }
                   }
               }
 
               private fun header(): View {
                   val h = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(12), dp(16), dp(4)) }
-                  h.addView(TextView(this).apply { text = "FloatDock"; textSize = 32f; typeface = Typeface.DEFAULT_BOLD; setTextColor(0xFFF4F6FC.toInt()) })
-                  h.addView(TextView(this).apply { text = "YOUR APPS. EVERYWHERE."; textSize = 11f; letterSpacing = 0.14f; typeface = Typeface.DEFAULT_BOLD; setTextColor(0xFF9298AA.toInt()); setPadding(0, dp(3), 0, dp(14)) })
+                  h.addView(TextView(this).apply { text = "FloatDock"; textSize = 32f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.BLACK) })
+                  h.addView(TextView(this).apply { text = "Floating virtual screens for apps & games"; textSize = 14f; setTextColor(0xFF6B6B70.toInt()); setPadding(0, 0, 0, dp(12)) })
                   statusBox = card()
                   h.addView(statusBox)
-                  startBtn = Button(this).apply {
-                      isAllCaps = false; textSize = 15f; typeface = Typeface.DEFAULT_BOLD
-                      setTextColor(Color.WHITE)
-                      backgroundTintList = android.content.res.ColorStateList.valueOf(0xFF526DFF.toInt())
-                      setOnClickListener { toggleService() }
-                  }
+                  startBtn = Button(this).apply { isAllCaps = false; textSize = 16f; setOnClickListener { toggleService() } }
                   h.addView(startBtn, LinearLayout.LayoutParams(-1, dp(52)).apply { topMargin = dp(12) })
 
                   val set = card()
@@ -1272,21 +1241,17 @@ jobs:
                   set.addView(sw("Keep screen on while playing games", "game_keep_on", true))
                   set.addView(sw("Keep CPU awake when screen is off", "wake", true))
                   set.addView(sw("Start on boot", "boot", false))
-                  set.addView(TextView(this).apply { text = "FLOATING WINDOW SIZE"; textSize = 11f; letterSpacing = 0.08f; typeface = Typeface.DEFAULT_BOLD; setTextColor(0xFF9DA4B7.toInt()); setPadding(dp(16), dp(12), dp(16), 0) })
+                  set.addView(TextView(this).apply { text = "Window size"; textSize = 15f; setPadding(dp(16), dp(8), dp(16), 0) })
                   val rg = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL; setPadding(dp(16), dp(4), dp(16), dp(10)) }
                   listOf("Small", "Medium", "Large").forEachIndexed { i, t ->
-                      rg.addView(RadioButton(this).apply {
-                          id = 100 + i; text = t; textSize = 13f
-                          setTextColor(0xFFE8EAF2.toInt())
-                          buttonTintList = android.content.res.ColorStateList.valueOf(0xFF6D8BFF.toInt())
-                      })
+                      rg.addView(RadioButton(this).apply { id = 100 + i; text = t; textSize = 14f })
                   }
                   rg.check(100 + Store.p(this).getInt("size", 1).coerceIn(0, 2))
                   rg.setOnCheckedChangeListener { _, id -> Store.p(this).edit().putInt("size", (id - 100).coerceIn(0, 2)).apply() }
                   set.addView(rg)
                   h.addView(set, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
 
-                  count = TextView(this).apply { textSize = 12f; setTextColor(0xFF9AA1B3.toInt()); setPadding(dp(4), dp(16), 0, dp(8)) }
+                  count = TextView(this).apply { textSize = 13f; setTextColor(0xFF6B6B70.toInt()); setPadding(dp(4), dp(16), 0, dp(6)) }
                   h.addView(count)
                   updCount()
 
@@ -1309,9 +1274,8 @@ jobs:
                   h.addView(tabs)
 
                   val q = EditText(this).apply {
-                      hint = "Search installed apps"; setSingleLine(); textSize = 14f; setPadding(dp(16), 0, dp(16), 0)
-                      setTextColor(0xFFF3F5FB.toInt()); setHintTextColor(0xFF858CA0.toInt())
-                      background = GradientDrawable().apply { cornerRadius = dp(13).toFloat(); setColor(0xFF171B26.toInt()); setStroke(dp(1), 0xFF2B3142.toInt()) }
+                      hint = "Search apps or games"; setSingleLine(); textSize = 15f; setPadding(dp(16), 0, dp(16), 0)
+                      background = GradientDrawable().apply { cornerRadius = dp(12).toFloat(); setColor(Color.WHITE) }
                   }
                   q.addTextChangedListener(object : TextWatcher {
                       override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
@@ -1337,7 +1301,7 @@ jobs:
                   gravity = Gravity.CENTER_VERTICAL; setPadding(dp(16), dp(8), dp(12), dp(8))
                   addView(TextView(context).apply {
                       text = (if (ok) "●  " else "○  ") + t; textSize = 15f
-                      setTextColor(if (ok) 0xFF55D68B.toInt() else if (btn.isEmpty()) 0xFFFF6B78.toInt() else 0xFFF0F2F8.toInt())
+                      setTextColor(if (ok) 0xFF1C8C3C.toInt() else if (btn.isEmpty()) 0xFFD70015.toInt() else Color.BLACK)
                   }, LinearLayout.LayoutParams(0, -2, 1f))
                   if (!ok && btn.isNotEmpty()) addView(Button(context).apply { text = btn; isAllCaps = false; setOnClickListener { a() } })
               }
@@ -1382,16 +1346,13 @@ jobs:
                       val a = shown[p]
                       val r = (v as? LinearLayout) ?: LinearLayout(this@MainActivity).apply {
                           gravity = Gravity.CENTER_VERTICAL; setPadding(dp(16), dp(8), dp(16), dp(8))
-                          setBackgroundColor(0xFF121620.toInt())
+                          setBackgroundColor(Color.WHITE)
                           addView(iconView(context, dp(44)), LinearLayout.LayoutParams(dp(44), dp(44)).apply { rightMargin = dp(14) })
                           val textCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-                          textCol.addView(TextView(context).apply { textSize = 15f; setTextColor(0xFFF2F4FA.toInt()); maxLines = 1 })
-                          textCol.addView(TextView(context).apply { textSize = 10f; setTextColor(0xFF91A8FF.toInt()); typeface = Typeface.DEFAULT_BOLD })
+                          textCol.addView(TextView(context).apply { textSize = 16f; setTextColor(Color.BLACK); maxLines = 1 })
+                          textCol.addView(TextView(context).apply { textSize = 11f; setTextColor(0xFF0A84FF.toInt()); typeface = Typeface.DEFAULT_BOLD })
                           addView(textCol, LinearLayout.LayoutParams(0, -2, 1f))
-                          addView(CheckBox(context).apply {
-                              isClickable = false; isFocusable = false
-                              buttonTintList = android.content.res.ColorStateList.valueOf(0xFF6D8BFF.toInt())
-                          })
+                          addView(CheckBox(context).apply { isClickable = false; isFocusable = false })
                       }
                       (r.getChildAt(0) as ImageView).setImageBitmap(Ic.get(this@MainActivity, a.pkg, dp(44)))
                       val textCol = r.getChildAt(1) as LinearLayout
