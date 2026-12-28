@@ -62,8 +62,8 @@ jobs:
               applicationId 'com.sttar.floatspace'
               minSdk 26
               targetSdk 33
-              versionCode 1
-              versionName '1.0.0'
+              versionCode 2
+              versionName '1.1.0'
             }
             buildFeatures { aidl true }
             compileOptions {
@@ -91,6 +91,8 @@ jobs:
               int createDisplay(String name, int w, int h, int dpi, in Surface surface) = 4;
               oneway void resizeDisplay(int displayId, int w, int h, int dpi, in Surface surface) = 5;
               oneway void releaseDisplay(int displayId) = 6;
+              oneway void pauseDisplay(int displayId) = 7;
+              oneway void resumeDisplay(int displayId, in Surface surface) = 8;
           }
           EOF
 
@@ -272,6 +274,14 @@ jobs:
                   } catch (_: Throwable) {}
               }
 
+              override fun pauseDisplay(id: Int) {
+                  try { vds[id]?.setSurface(null) } catch (_: Throwable) {}
+              }
+
+              override fun resumeDisplay(id: Int, surface: Surface) {
+                  try { vds[id]?.setSurface(surface) } catch (_: Throwable) {}
+              }
+
               override fun releaseDisplay(id: Int) {
                   try { vds.remove(id)?.release() } catch (_: Throwable) {}
               }
@@ -402,7 +412,7 @@ jobs:
           }
 
           class FloatService : Service() {
-              companion object { @Volatile var running = false; const val MAX = 3 }
+              companion object { @Volatile var running = false; const val MAX = 2 }
 
               private class Win(val pkg: String, val isGame: Boolean) {
                   var vd: VirtualDisplay? = null
@@ -423,6 +433,7 @@ jobs:
                   var miniLp: WindowManager.LayoutParams? = null
                   var tries = 0
                   var remote = false
+                  var surfacePaused = false
                   var vdTries = 0
               }
 
@@ -450,7 +461,7 @@ jobs:
               }
               private val args by lazy {
                   Shizuku.UserServiceArgs(ComponentName(packageName, ShellService::class.java.name))
-                      .daemon(false).processNameSuffix("shell").debuggable(false).version(3)
+                      .daemon(false).processNameSuffix("shell").debuggable(false).version(4)
               }
               private val binderL = Shizuku.OnBinderReceivedListener { bindShell(); refreshNotif() }
               private val deadL = Shizuku.OnBinderDeadListener { shell = null; refreshNotif() }
@@ -465,15 +476,15 @@ jobs:
               // After screen off / lock / unlock: reconnect Shizuku and re-attach every window's picture
               private val screenR = object : BroadcastReceiver() {
                   override fun onReceive(c: Context, i: Intent) {
-                      val unlocked = i.action == Intent.ACTION_USER_PRESENT
                       bindShell()
                       refreshNotif()
                       hd.postDelayed({
                           bindShell()
+                          val pauseHidden = Store.p(this@FloatService).getBoolean("pause_minimized", true)
                           for (w in wins.values.toList()) {
-                              if (!w.remote) { try { w.vd?.surface = w.surface } catch (_: Throwable) {} }
-                              w.tv?.invalidate()
-                              if (unlocked && !w.remote && w.display >= 0) relaunchSoft(w)
+                              // Reattach the existing display surface; never relaunch the app task.
+                              setDisplayPaused(w, w.hidden && pauseHidden, force = true)
+                              w.tv?.postInvalidate()
                           }
                       }, 600)
                   }
@@ -510,8 +521,7 @@ jobs:
                   running = true
                   wm = getSystemService(WINDOW_SERVICE) as WindowManager
                   startForeground(1, notif())
-                  if (Store.p(this).getBoolean("wake", true))
-                      wl = (getSystemService(POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "fd:keep").also { it.acquire() }
+                  updateWakeLock()
                   try { Shizuku.addBinderReceivedListenerSticky(binderL) } catch (_: Throwable) {}
                   try { Shizuku.addBinderDeadListener(deadL) } catch (_: Throwable) {}
                   try {
@@ -532,8 +542,30 @@ jobs:
                   try { unregisterReceiver(screenR) } catch (_: Throwable) {}
                   try { Shizuku.removeBinderDeadListener(deadL) } catch (_: Throwable) {}
                   try { Shizuku.removeBinderReceivedListener(binderL); Shizuku.unbindUserService(args, conn, true) } catch (_: Throwable) {}
-                  wl?.let { if (it.isHeld) it.release() }
+                  releaseWakeLock()
                   super.onDestroy()
+              }
+
+              private fun updateWakeLock() {
+                  val keepActive = Store.p(this).getBoolean("wake", false)
+                  val allowHidden = !Store.p(this).getBoolean("pause_minimized", true)
+                  val hasActiveWindow = wins.values.any { !it.hidden || allowHidden }
+                  if (keepActive && hasActiveWindow) {
+                      if (wl?.isHeld != true) {
+                          try {
+                              wl = (getSystemService(POWER_SERVICE) as PowerManager)
+                                  .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "floatspace:active").also {
+                                      it.setReferenceCounted(false)
+                                      it.acquire()
+                                  }
+                          } catch (_: Throwable) { wl = null }
+                      }
+                  } else releaseWakeLock()
+              }
+
+              private fun releaseWakeLock() {
+                  try { wl?.let { if (it.isHeld) it.release() } } catch (_: Throwable) {}
+                  wl = null
               }
 
               private fun refreshNotif() {
@@ -639,12 +671,9 @@ jobs:
               // Based on the SHORT side of the window, so portrait <-> landscape gives the same DPI.
               // (A DPI change restarts most apps; an orientation change alone does not.)
               private fun calcDpi(contentW: Int, contentH: Int): Int {
-                  val baseDpi = resources.displayMetrics.densityDpi
-                  if (!Store.p(this).getBoolean("autofit_dpi", true)) return baseDpi
-                  val (portW, _) = screenPortraitBounds()
-                  val shortSide = min(contentW, contentH)
-                  val scaled = (baseDpi * (max(shortSide, 1).toFloat() / max(portW, 1))).toInt()
-                  return scaled.coerceIn(140, baseDpi)
+                  // Keep the phone's real density. Scaling DPI down with the window width makes
+                  // apps believe they still have full-screen dp width, causing clipped layouts.
+                  return resources.displayMetrics.densityDpi.coerceIn(120, 640)
               }
 
               private fun cloneScaledTouch(e: MotionEvent, tv: View, win: Win): MotionEvent {
@@ -688,7 +717,7 @@ jobs:
                   val startLand = isGame && p.getBoolean("game_land", true)
 
                   val (portW, portH) = screenPortraitBounds()
-                  val f = when (sizePref) { 0 -> 0.58f; 2 -> 0.94f; else -> 0.78f }
+                  val f = when (sizePref) { 0 -> 0.70f; 2 -> 0.96f; else -> 0.88f }
                   val tb = dp(38)
 
                   val baseW = (portW * f).toInt() and -2
@@ -702,7 +731,7 @@ jobs:
                       dpi = calcDpi(contentW, contentH)
                   }
 
-                  val keepOn = if (p.getBoolean("game_keep_on", true) && isGame)
+                  val keepOn = if (p.getBoolean("game_keep_on", false) && isGame)
                       WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON else 0
 
                   val lp = WindowManager.LayoutParams(
@@ -721,9 +750,9 @@ jobs:
 
                   fun iconBtn(res: Int, tint: Int, a: () -> Unit) = ImageView(this).apply {
                       setImageResource(res); setColorFilter(tint)
-                      setPadding(dp(8), dp(8), dp(8), dp(8))
+                      setPadding(dp(6), dp(6), dp(6), dp(6))
                       setOnClickListener { a() }
-                      layoutParams = LinearLayout.LayoutParams(dp(36), dp(36))
+                      layoutParams = LinearLayout.LayoutParams(dp(32), dp(32))
                   }
 
                   // Title bar: icon, name, back, rotate (for games/landscape), minimize, close. Drag to move.
@@ -733,7 +762,7 @@ jobs:
                           setColor(0xFF171B26.toInt())
                           setStroke(dp(1), 0x665B7CFF)
                       }
-                      setPadding(dp(8), 0, dp(2), 0)
+                      setPadding(dp(6), 0, dp(2), 0)
                   }
                   bar.addView(appIcon(this, pkg, dp(22)), LinearLayout.LayoutParams(dp(22), dp(22)))
                   bar.addView(TextView(this).apply {
@@ -841,8 +870,10 @@ jobs:
                           MotionEvent.ACTION_DOWN -> { rw = lp.width; rh = lp.height; px = e.rawX; py = e.rawY }
                           MotionEvent.ACTION_MOVE -> {
                               val sc = realScreen()
-                              lp.width = (rw + (e.rawX - px).toInt()).coerceIn(dp(220), sc.x) and -2
-                              lp.height = (rh + (e.rawY - py).toInt()).coerceIn(dp(220), sc.y) and -2
+                              val maxW = max(dp(240), sc.x - max(0, lp.x))
+                              val maxH = max(tb + dp(180), sc.y - max(0, lp.y))
+                              lp.width = (rw + (e.rawX - px).toInt()).coerceIn(dp(240), maxW) and -2
+                              lp.height = (rh + (e.rawY - py).toInt()).coerceIn(tb + dp(180), maxH) and -2
                               try {
                                   wm.updateViewLayout(root, lp)
                                   root.requestLayout()
@@ -865,11 +896,13 @@ jobs:
                   win.tv = tv
                   win.lp = lp
                   wins[pkg] = win
+                  updateWakeLock()
 
                   try {
                       wm.addView(root, lp)
                   } catch (e: Exception) {
                       wins.remove(pkg)
+                      updateWakeLock()
                       toast("Overlay error: ${e.message}")
                       return
                   }
@@ -956,13 +989,7 @@ jobs:
                   }
               }
 
-              private fun relaunchSoft(w: Win) {
-                  val i = packageManager.getLaunchIntentForPackage(w.pkg) ?: return
-                  val cn = i.component?.flattenToShortString() ?: return
-                  shell?.exec("am start -n $cn --display ${w.display} --user 0 -f 0x10000000")
-              }
-
-              private fun launchOn(win: Win) {
+               private fun launchOn(win: Win) {
                   val i = packageManager.getLaunchIntentForPackage(win.pkg) ?: return
                   val cn = i.component?.flattenToShortString() ?: return
                   val s = shell
@@ -985,25 +1012,50 @@ jobs:
                   } catch (e: Exception) { toast("Launch failed: ${e.message}") }
               }
 
-              // ---- Minimize: the window keeps running (invisible) and a draggable app-icon bubble stands in for it
+              // ---- Minimize: keep the same Activity/display task; optionally detach its output surface.
+              private fun setDisplayPaused(w: Win, paused: Boolean, force: Boolean = false) {
+                  if (!force && w.surfacePaused == paused) return
+                  try {
+                      if (w.remote) {
+                          val remoteShell = shell ?: run { bindShell(); return }
+                          if (paused) remoteShell.pauseDisplay(w.display)
+                          else w.surface?.let { remoteShell.resumeDisplay(w.display, it) }
+                      } else {
+                          val display = w.vd ?: return
+                          if (paused) display.setSurface(null)
+                          else w.surface?.let { display.setSurface(it) }
+                      }
+                      w.surfacePaused = paused
+                  } catch (_: Throwable) {
+                      // Keep the original surface attached if the OEM rejects surface pausing.
+                      w.surfacePaused = false
+                  }
+              }
+
               private fun hideWin(w: Win) {
                   val l = w.lp ?: return
                   if (w.hidden) return
+                  w.hidden = true
+                  if (Store.p(this).getBoolean("pause_minimized", true))
+                      setDisplayPaused(w, true, force = true)
                   l.alpha = 0f
                   l.flags = l.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
                   try { wm.updateViewLayout(w.root, l) } catch (_: Exception) {}
-                  w.hidden = true
+                  updateWakeLock()
                   addMini(w)
                   raiseBubble()
               }
 
               private fun showWin(w: Win) {
                   val l = w.lp ?: return
+                  if (Store.p(this).getBoolean("pause_minimized", true))
+                      setDisplayPaused(w, false, force = true)
                   l.alpha = 1f
                   l.flags = l.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
                   try { wm.updateViewLayout(w.root, l) } catch (_: Exception) {}
                   w.hidden = false
                   removeMini(w)
+                  updateWakeLock()
                   raiseBubble()
               }
 
@@ -1074,6 +1126,7 @@ jobs:
 
               private fun closeWin(w: Win) {
                   wins.remove(w.pkg)
+                  updateWakeLock()
                   removeMini(w)
                   w.resizeRun?.let { hd.removeCallbacks(it) }
                   if (w.remote) { try { shell?.releaseDisplay(w.display) } catch (_: Throwable) {} } else { try { w.vd?.release() } catch (_: Exception) {} }
@@ -1297,10 +1350,10 @@ jobs:
                   h.addView(startBtn, LinearLayout.LayoutParams(-1, dp(52)).apply { topMargin = dp(12) })
 
                   val set = card()
-                  set.addView(sw("Auto-fit DPI (prevents zoomed/cut-off app)", "autofit_dpi", true))
                   set.addView(sw("Open games in floating Landscape", "game_land", true))
-                  set.addView(sw("Keep screen on while playing games", "game_keep_on", true))
-                  set.addView(sw("Keep CPU awake when screen is off", "wake", true))
+                  set.addView(sw("Pause rendering when minimized (lower heat; may pause games)", "pause_minimized", true))
+                  set.addView(sw("Keep screen on while games are open", "game_keep_on", false))
+                  set.addView(sw("Keep CPU awake while a window is active", "wake", false))
                   set.addView(sw("Start on boot", "boot", false))
                   set.addView(TextView(this).apply { text = "FLOATING WINDOW SIZE"; textSize = 11f; letterSpacing = 0.08f; typeface = Typeface.DEFAULT_BOLD; setTextColor(0xFF9DA4B7.toInt()); setPadding(dp(16), dp(12), dp(16), 0) })
                   val rg = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL; setPadding(dp(16), dp(4), dp(16), dp(10)) }
