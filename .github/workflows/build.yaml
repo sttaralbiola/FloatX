@@ -62,8 +62,8 @@ jobs:
               applicationId 'com.sttar.floatspace'
               minSdk 26
               targetSdk 33
-              versionCode 3
-              versionName '1.2.0'
+              versionCode 4
+              versionName '1.3.0'
             }
             buildFeatures { aidl true }
             compileOptions {
@@ -174,7 +174,6 @@ jobs:
           cat > $K/ShellService.kt <<'EOF'
           package com.sttar.floatspace
 
-          import android.app.ActivityManager
           import android.content.Context
           import android.hardware.display.DisplayManager
           import android.hardware.display.VirtualDisplay
@@ -183,6 +182,7 @@ jobs:
           import android.view.*
           import java.lang.reflect.Method
           import java.util.concurrent.ConcurrentHashMap
+          import java.util.concurrent.TimeUnit
 
           // Runs in the Shizuku shell process (uid 2000)
           class ShellService() : IShell.Stub() {
@@ -284,18 +284,24 @@ jobs:
                   try { vds[id]?.setSurface(surface) } catch (_: Throwable) {}
               }
 
-              @Suppress("DEPRECATION")
               override fun isPackageTaskOnDisplay(pkg: String, displayId: Int): Boolean {
-                  // Query Android's task list directly; avoid spawning a dumpsys process every 7 seconds.
+                  // Inspect only the selected display's resumed ActivityRecord.
+                  // Avoid hidden RunningTaskInfo fields that are absent from some public SDKs.
                   if (!pkg.matches(Regex("[A-Za-z0-9_.]+"))) return true
                   return try {
-                      if (Build.VERSION.SDK_INT < 29) return true
-                      val am = (ctx ?: return true).getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-                      am.getRunningTasks(100).any {
-                          it.displayId == displayId && it.topActivity?.packageName == pkg
+                      val command = "dumpsys activity activities | awk '/^Display #$displayId / {inside=1; next} /^Display #[0-9]+ / {inside=0} inside && /mResumedActivity:|topResumedActivity=/ {line=\$0} END {print line}'"
+                      val process = Runtime.getRuntime().exec(arrayOf("sh", "-c", command))
+                      val line = process.inputStream.bufferedReader().use { it.readText().trim() }
+                      if (!process.waitFor(2, TimeUnit.SECONDS)) {
+                          process.destroyForcibly()
+                          true
+                      } else {
+                          val activePackage = Regex("""(?:mResumedActivity:|topResumedActivity=).*?\s([A-Za-z0-9_.]+)/""")
+                              .find(line)?.groupValues?.get(1)
+                          activePackage == null || activePackage == pkg
                       }
                   } catch (_: Throwable) {
-                      // Fail closed: don't repeatedly relaunch an app when task inspection is unavailable.
+                      // Fail closed: don't relaunch repeatedly if task inspection itself fails.
                       true
                   }
               }
